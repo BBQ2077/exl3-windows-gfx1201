@@ -2,16 +2,24 @@
 Deterministic output accumulation of the fused MoE kernel (ext.exl3_moe + ext.exl3_moe_gather): the slot-and-gather
 path must be bit-reproducible across runs, agree with the atomic path to fp32 rounding, and match a torch reference
 of the expert MLP (testlib.moe.expert_mlp_ref); the 32 / 64-row tile instances launched per expert range must agree
-with a single 16-row launch; foreign (expert-parallel) picks in the sentinel bucket must never be gathered.
+with a single 16-row launch; an order table changes when an expert is drawn, not its result; foreign
+(expert-parallel) picks in the sentinel bucket must never be gathered.
 """
 import pytest
 import torch
 
 from exllamav3.ext import exllamav3_ext as ext
+from exllamav3.util.backend import gfx_arch
 from testlib.exl3 import rand_experts
 from testlib.moe import contiguous_layout, expert_mlp_ref, expert_ptr_tables, experts_to, moe_buffers, routing_layout
 
 H, I, K, E, TOPK, T, CAP = 256, 256, 4, 8, 2, 64, 128
+
+
+@pytest.fixture(autouse = True)
+def _pin_fp16_moe(monkeypatch):
+    # Keep the RDNA4-default INT8 MoE path off for the fp16 accuracy and bit-identity tests below.
+    monkeypatch.setenv("EXL3_ROCM_MOE_INT8", "0")
 
 
 def routed_ref(ex, y, sel, w):
@@ -28,11 +36,11 @@ def routed_ref(ex, y, sel, w):
 
 
 def launch(y, out, layout_args, bufs, tabs, num_active = -1, scratch = None, base = None, lo = 1, hi = CAP,
-           m_tile = 16):
+           m_tile = 16, order = None):
     expert_count, token_sorted, weight_sorted = layout_args
     ext.exl3_moe(y, out, expert_count, token_sorted, weight_sorted, *bufs, 0, K, K, K,
-                 *tabs["g"], *tabs["u"], *tabs["d"], False, True, False, True, False, True, 0.0, num_active,
-                 scratch, base, lo, hi, m_tile)
+                 *tabs["g"], *tabs["u"], *tabs["d"], False, True, False, True, False, True, 0.0, 0.0, num_active,
+                 scratch, base, lo, hi, m_tile, order)
 
 
 @pytest.mark.parametrize("seed", [0, 1])
@@ -71,6 +79,43 @@ def test_fused_det_matches_atomic_and_reference(device, seed):
     assert (d1 - a).abs().max().item() <= 1e-5 * scale, "det vs atomic"
     assert (d1 - ref).abs().max().item() <= 3e-3 * scale, "det vs reference"
     assert (a - ref).abs().max().item() <= 3e-3 * scale, "atomic vs reference"
+
+
+def test_fused_order_table(device):
+    """A launch's experts drawn through an order table (largest first, as the layer passes it for the wide row
+    tile, or any other order) give the same slots as the index-order draw, bit for bit: the order only decides
+    which group takes which expert when"""
+    counts = [40, 128, 3, 33, 100, 64, 65, 16, 127, 34, 96, 50, 120]
+    E2 = len(counts)
+    gen = torch.Generator().manual_seed(9)
+    ex = experts_to(rand_experts(E2, H, I, K, gen), device)
+    A = sum(counts)
+    y = (torch.randn((A, H), generator = gen) * 0.05).half().to(device)
+    weight_sorted = (torch.rand((A,), generator = gen) * 0.5 + 0.5).half().to(device)
+    token_sorted, expert_count, starts = contiguous_layout(counts, device)
+    bufs = moe_buffers(H, I, CAP, device)
+    tabs = expert_ptr_tables(ex, device)
+    wide = [e for e, c in enumerate(counts) if c >= 33]
+
+    def run(order):
+        scratch = torch.full((A, H), float("nan"), dtype = torch.float, device = device)
+        out = torch.zeros((A, H), dtype = torch.float, device = device)
+        o = torch.tensor(order, dtype = torch.int32, device = device) if order is not None else None
+        launch(y, out, (expert_count, token_sorted, weight_sorted), bufs, tabs, len(wide), scratch, starts.clone(), 33, CAP,
+               64, o)
+        torch.cuda.synchronize()
+        return scratch
+
+    plain = run(None)
+    rows = torch.zeros(A, dtype = torch.bool)
+    for e in wide:
+        rows[int(starts[e]) : int(starts[e]) + counts[e]] = True
+    assert not torch.isnan(plain[rows]).any() and torch.isnan(plain[~rows]).all()
+    for order in (sorted(wide, key = lambda e: -counts[e]), wide[::-1], wide[3:] + wide[:3]):
+        got = run(order)
+        assert torch.equal(got[rows], plain[rows]) and torch.isnan(got[~rows]).all()
+    with pytest.raises(RuntimeError):
+        run(wide[:-1])      # must name every expert of the launch
 
 
 @pytest.mark.parametrize("dims", [(256, 128), (512, 256)])   # N = 128 and N = 256 shapes
@@ -229,3 +274,49 @@ def test_empty_gather(device, tokens, topk):
         ext.exl3_moe_gather(out.half(), scratch, flat, flat, tables, tables, tables,
                             torch.empty(tokens * topk, dtype = torch.half, device = device))
     _device_still_works(device)
+
+
+@pytest.mark.rocm_only
+@pytest.mark.parametrize("K_i8", [1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0])
+@pytest.mark.parametrize("dims", [(128, 128), (256, 128), (512, 256)])
+def test_fused_int8_rocm(device, monkeypatch, K_i8, dims):
+    """RDNA3/4 pipelined INT8 WMMA MoE mainloop (EXL3_ROCM_MOE_INT8=1) across all supported rates and tile widths"""
+    if not gfx_arch(device).startswith(("gfx11", "gfx12")):
+        pytest.skip("INT8 WMMA MoE requires gfx11/gfx12")
+    monkeypatch.setenv("EXL3_ROCM_MOE_INT8", "1")
+    monkeypatch.setenv("EXL3_ROCM_MOE_INT8_MIN_ROWS", "1")
+
+    Hd, Id = dims
+    counts = [1, 16, 17, 32, 33, 48, 49, 64, 100]
+    E2 = len(counts)
+    gen = torch.Generator().manual_seed(17)
+    ex = experts_to(rand_experts(E2, Hd, Id, K_i8, gen), device)
+    tabs = expert_ptr_tables(ex, device)
+    A = sum(counts)
+    y = (torch.randn((A, Hd), generator = gen) * 0.05).half().to(device)
+    ws = (torch.rand((A,), generator = gen) * 0.5 + 0.5).half().to(device)
+    tok, ec, starts = contiguous_layout(counts, device)
+    bufs = moe_buffers(Hd, Id, CAP, device)
+
+    def run(det):
+        out = torch.zeros((A, Hd), dtype = torch.float, device = device)
+        scratch = torch.full((A, Hd), float("nan"), dtype = torch.float, device = device) if det else None
+        base = starts.clone() if det else None
+        ext.exl3_moe(y, out, ec, tok, ws, *bufs, 0, K_i8, K_i8, K_i8,
+                     *tabs["g"], *tabs["u"], *tabs["d"], False, True, False, True, False, True, 0.0, 0.0, -1,
+                     scratch, base, 1, CAP, 64, None)
+        torch.cuda.synchronize()
+        return scratch if det else out
+
+    d1, d2, a = run(True), run(True), run(False)
+    assert torch.equal(d1, d2), "INT8 deterministic path is not bit-reproducible"
+    ref = torch.empty((A, Hd), dtype = torch.float, device = device)
+    for e in range(E2):
+        s = int(starts[e])
+        rows = slice(s, s + counts[e])
+        ref[rows] = expert_mlp_ref(ex, e, y[rows], K_i8, K_i8) * ws[rows].float().unsqueeze(1)
+    scale = ref.abs().max().item()
+    assert (d1 - a).abs().max().item() <= 1e-5 * scale, "INT8 det vs atomic"
+    rel_rms = (d1 - ref).pow(2).mean().sqrt().item() / ref.pow(2).mean().sqrt().item()
+    assert rel_rms <= 0.025, f"INT8 rel_rms={rel_rms:.5f}"
+    assert (d1 - ref).abs().max().item() <= 0.04 * scale, "INT8 max error vs fp16 reference"

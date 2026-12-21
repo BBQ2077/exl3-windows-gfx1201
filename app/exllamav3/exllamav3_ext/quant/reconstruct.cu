@@ -22,8 +22,8 @@ void reconstruct_tile
     constexpr int packed_size = 16 * K + (HALF ? 8 : 0);  // in uint16s
 
     int t = threadIdx.x;
-    int lane_id = t % 32;
-    int warp_id = t / 32;
+    int lane_id = t & 31;
+    int warp_id = t >> 5;
     int k = blockIdx.y;
     int n = blockIdx.x * 8;
     int tiles_n = gridDim.x;
@@ -38,7 +38,7 @@ void reconstruct_tile
 
     // Dequant
     register FragB frag[2];
-    dq_dispatch<K, cb, HALF>(s_packed[warp_id], lane_id * 8, frag[0], frag[1]);
+    dq_dispatch<K, cb, HALF>(s_packed[warp_id], lane_id << 3, frag[0], frag[1]);
 
     // Shuffle from tensor core layout to row major tile
 //    __shared__ half tile[16 * 8 * 16];
@@ -59,11 +59,11 @@ void reconstruct_tile
         half2 m5 = __halves2half2(__high2half(frag[1][0]), __high2half(n2));
         half2 m6 = __halves2half2(__low2half(frag[1][1]), __low2half(n3));
         half2 m7 = __halves2half2(__high2half(frag[1][1]), __high2half(n3));
-        int r0 = (lane_id % 4) * 2;
+        int r0 = (lane_id & 3) << 1;
         int r1 = r0 + 1;
         int r2 = r0 + 8;
         int r3 = r0 + 9;
-        int c0 = lane_id / 8;
+        int c0 = lane_id >> 3;
         int c1 = c0 + 4;
         tile[r0][warp_id][c0] = m0;
         tile[r1][warp_id][c0] = m1;
@@ -77,8 +77,8 @@ void reconstruct_tile
     __syncthreads();
 
     // Store unpacked tile
-    int r = t / 16;
-    int c = t % 16;
+    int r = t >> 4;
+    int c = t & 15;
     int4* tile_int4 = (reinterpret_cast<int4*> (tile));
     int4* out_int4 = ((int4*) g_unpacked) + (k * 16 + r) * 2 * out_blocks_n + n * 2 + c;
     *out_int4 = tile_int4[t];
@@ -224,13 +224,402 @@ void reconstruct_had_tile
     constexpr float r_scale = 0.08838834764831845f;
 
     int t = threadIdx.x;
-    int lane_id = t % 32;
-    int warp_id = t / 32;
+    int lane_id = t & 31;
+    int warp_id = t >> 5;
     int kb = blockIdx.y;
     int nb = blockIdx.x;
     int n = nb * 8;
     int row_len = gridDim.x * 128;
 
+#if !defined(USE_ROCM) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    // Tensor Core 2D Sylvester H128 = (H8 x H16) W (H8 x H16) / 128:
+    //   1. Dequant produces each 16x16 sub-tile directly in m16n8k16 B-fragment layout.
+    //   2. Stage 1 (left H16/4) and Stage 2 (right H16/4) run in registers via 4 MMAs with zero shuffles.
+    //   3. Stage 3 (left H8/4) runs in registers across the 8 vertical sub-tiles held by each warp.
+    //   4. Single bank-conflict-free SMEM exchange (reusing s_packed's 32 KB buffer) feeds Stage 4
+    //      (right H8/2 via 3 HFMA2 warp shuffles) + suh/svh scaling + coalesced 16-byte global stores.
+    static_assert(RH_THREADS == 256, "MMA reconstruct_had_tile requires 8 warps");
+    union SharedBuf
+    {
+        uint32_t packed[8][8][packed_size / 2];
+        uint4 tile_u4[128 * 16];
+    };
+    __shared__ SharedBuf smem;
+
+    constexpr unsigned j_int4 = packed_size / 8;
+    for (unsigned u = (unsigned) t; u < 64u * j_int4; u += RH_THREADS)
+    {
+        unsigned j = u / (8u * j_int4);
+        unsigned r = u % (8u * j_int4);
+        const uint16_t* gp = g_packed +
+            ((size_t) ((kb * 8 + (int) j) * packed_blocks_n + packed_n_offset + n)) * packed_size;
+        ((int4*) smem.packed[j])[r] = ((const int4*) gp)[r];
+    }
+    __syncthreads();
+
+    const DqLaneMeta<K, HALF> dq_meta(lane_id);
+    const uint2 h16_ps = had_sylvester_mma_ps_128<true>(lane_id);
+    const int wn = warp_id;
+
+    half2 reg[8][4];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j)
+    {
+        register FragB frag[2];
+        dq_dispatch_pre<K, cb, HALF>(smem.packed[j][wn], dq_meta, frag[0], frag[1]);
+
+        const uint32_t b00 = *reinterpret_cast<const uint32_t*>(&frag[0][0]);
+        const uint32_t b01 = *reinterpret_cast<const uint32_t*>(&frag[0][1]);
+        const uint32_t b10 = *reinterpret_cast<const uint32_t*>(&frag[1][0]);
+        const uint32_t b11 = *reinterpret_cast<const uint32_t*>(&frag[1][1]);
+
+        // Stage 1: U = (H_16 / 4) * W_{j, wn}
+        const float4 u0 = had_mma_m16n8k16_zero(h16_ps, b00, b01);
+        const float4 u1 = had_mma_m16n8k16_zero(h16_ps, b10, b11);
+
+        // D-fragment layout matches A-fragment layout directly (zero shuffles)
+        const uint32_t a0 = had_pack_h2(u0.x, u0.y);
+        const uint32_t a1 = had_pack_h2(u0.z, u0.w);
+        const uint32_t a2 = had_pack_h2(u1.x, u1.y);
+        const uint32_t a3 = had_pack_h2(u1.z, u1.w);
+
+        // Stage 2: M = U * (H_16 / 4); H_16 is symmetric so B_left = {p, p}, B_right = {p, s}
+        const float4 v0 = had_mma_m16n8k16_ab_zero(a0, a1, a2, a3, h16_ps.x, h16_ps.x);
+        const float4 v1 = had_mma_m16n8k16_ab_zero(a0, a1, a2, a3, h16_ps.x, h16_ps.y);
+
+        reg[j][0] = __floats2half2_rn(v0.x, v0.y);
+        reg[j][1] = __floats2half2_rn(v0.z, v0.w);
+        reg[j][2] = __floats2half2_rn(v1.x, v1.y);
+        reg[j][3] = __floats2half2_rn(v1.z, v1.w);
+    }
+    __syncthreads();
+
+    // Stage 3: in-register Sylvester H_8 / 4 across j = 0..7, store swizzled to smem.tile_u4
+    const int group = lane_id >> 2;
+    const int tid = lane_id & 3;
+    const half2 quarter2 = __float2half2_rn(0.25f);
+    half2* stile_h2 = reinterpret_cast<half2*>(smem.tile_u4);
+
+    #pragma unroll
+    for (int k = 0; k < 4; ++k)
+    {
+        half2 t0 = __hadd2(reg[0][k], reg[1][k]), t1 = __hsub2(reg[0][k], reg[1][k]);
+        half2 t2 = __hadd2(reg[2][k], reg[3][k]), t3 = __hsub2(reg[2][k], reg[3][k]);
+        half2 t4 = __hadd2(reg[4][k], reg[5][k]), t5 = __hsub2(reg[4][k], reg[5][k]);
+        half2 t6 = __hadd2(reg[6][k], reg[7][k]), t7 = __hsub2(reg[6][k], reg[7][k]);
+
+        half2 u0 = __hadd2(t0, t2), u2 = __hsub2(t0, t2);
+        half2 u1 = __hadd2(t1, t3), u3 = __hsub2(t1, t3);
+        half2 u4 = __hadd2(t4, t6), u6 = __hsub2(t4, t6);
+        half2 u5 = __hadd2(t5, t7), u7 = __hsub2(t5, t7);
+
+        const int q_swz = (wn * 2 + (k >> 1)) ^ group;
+        const int col_h2 = q_swz * 4 + tid;
+        const int r_base = ((k & 1) << 3) + group;
+
+        stile_h2[(0 * 16 + r_base) * 64 + col_h2] = __hmul2(__hadd2(u0, u4), quarter2);
+        stile_h2[(4 * 16 + r_base) * 64 + col_h2] = __hmul2(__hsub2(u0, u4), quarter2);
+        stile_h2[(1 * 16 + r_base) * 64 + col_h2] = __hmul2(__hadd2(u1, u5), quarter2);
+        stile_h2[(5 * 16 + r_base) * 64 + col_h2] = __hmul2(__hsub2(u1, u5), quarter2);
+        stile_h2[(2 * 16 + r_base) * 64 + col_h2] = __hmul2(__hadd2(u2, u6), quarter2);
+        stile_h2[(6 * 16 + r_base) * 64 + col_h2] = __hmul2(__hsub2(u2, u6), quarter2);
+        stile_h2[(3 * 16 + r_base) * 64 + col_h2] = __hmul2(__hadd2(u3, u7), quarter2);
+        stile_h2[(7 * 16 + r_base) * 64 + col_h2] = __hmul2(__hsub2(u3, u7), quarter2);
+    }
+    __syncthreads();
+
+    // Stage 4: Sylvester H_8 / 2 across wn = q >> 1 (3 HFMA2 warp shuffles) + suh/svh + 16B coalesced store
+    const int row_half = lane_id >> 4;
+    const int q = lane_id & 15;
+    const half2 sgn2 = (lane_id & 2) ? __float2half2_rn(-1.0f) : __float2half2_rn(1.0f);
+    const half2 sgn4 = (lane_id & 4) ? __float2half2_rn(-1.0f) : __float2half2_rn(1.0f);
+    const half2 sgn8 = (lane_id & 8) ? __float2half2_rn(-1.0f) : __float2half2_rn(1.0f);
+    const half2 half2_val = __float2half2_rn(0.5f);
+    const uint4 sv_u4 = ((const uint4*) (svh + nb * 128))[q];
+    const half2 sv0 = *reinterpret_cast<const half2*>(&sv_u4.x);
+    const half2 sv1 = *reinterpret_cast<const half2*>(&sv_u4.y);
+    const half2 sv2 = *reinterpret_cast<const half2*>(&sv_u4.z);
+    const half2 sv3 = *reinterpret_cast<const half2*>(&sv_u4.w);
+
+    #pragma unroll
+    for (int rr = 0; rr < 8; ++rr)
+    {
+        const int R = warp_id * 16 + rr * 2 + row_half;
+        const uint4 raw = smem.tile_u4[R * 16 + (q ^ (R & 7))];
+        half2 h0 = *reinterpret_cast<const half2*>(&raw.x);
+        half2 h1 = *reinterpret_cast<const half2*>(&raw.y);
+        half2 h2 = *reinterpret_cast<const half2*>(&raw.z);
+        half2 h3 = *reinterpret_cast<const half2*>(&raw.w);
+
+        h0 = __hfma2(h0, sgn2, __shfl_xor_sync(0xffffffffu, h0, 2));
+        h1 = __hfma2(h1, sgn2, __shfl_xor_sync(0xffffffffu, h1, 2));
+        h2 = __hfma2(h2, sgn2, __shfl_xor_sync(0xffffffffu, h2, 2));
+        h3 = __hfma2(h3, sgn2, __shfl_xor_sync(0xffffffffu, h3, 2));
+
+        h0 = __hfma2(h0, sgn4, __shfl_xor_sync(0xffffffffu, h0, 4));
+        h1 = __hfma2(h1, sgn4, __shfl_xor_sync(0xffffffffu, h1, 4));
+        h2 = __hfma2(h2, sgn4, __shfl_xor_sync(0xffffffffu, h2, 4));
+        h3 = __hfma2(h3, sgn4, __shfl_xor_sync(0xffffffffu, h3, 4));
+
+        h0 = __hfma2(h0, sgn8, __shfl_xor_sync(0xffffffffu, h0, 8));
+        h1 = __hfma2(h1, sgn8, __shfl_xor_sync(0xffffffffu, h1, 8));
+        h2 = __hfma2(h2, sgn8, __shfl_xor_sync(0xffffffffu, h2, 8));
+        h3 = __hfma2(h3, sgn8, __shfl_xor_sync(0xffffffffu, h3, 8));
+
+        const half2 su2 = __hmul2(__half2half2(suh[kb * 128 + R]), half2_val);
+        const half2 o0 = __hmul2(__hmul2(h0, su2), sv0);
+        const half2 o1 = __hmul2(__hmul2(h1, su2), sv1);
+        const half2 o2 = __hmul2(__hmul2(h2, su2), sv2);
+        const half2 o3 = __hmul2(__hmul2(h3, su2), sv3);
+        uint4 out;
+        out.x = *reinterpret_cast<const uint32_t*>(&o0);
+        out.y = *reinterpret_cast<const uint32_t*>(&o1);
+        out.z = *reinterpret_cast<const uint32_t*>(&o2);
+        out.w = *reinterpret_cast<const uint32_t*>(&o3);
+        ((uint4*) (g_unpacked + (size_t) (kb * 128 + R) * row_len + nb * 128))[q] = out;
+    }
+#elif defined(USE_ROCM) && (defined(__GFX11__) || defined(__GFX12__))
+    // RDNA3 (gfx11) / RDNA4 (gfx12) wave32 16x16x16 WMMA 2D Sylvester H128:
+    //   1. Dequant FragB writes W^T directly into a wave-private 512 B LDS staging buffer (zero shuffles).
+    //   2. Stage 1 (left H16/4) + Stage 2 (right H16/4) run via 2 WMMAs per 16x16 sub-tile.
+    //   3. Stage 3 (left H8/4) runs in registers across j = 0..7, then writes swizzled uint4s into 32 KB LDS.
+    //   4. Stage 4 (right H8/2) runs 3 HFMA2 DPP/shfl_xor stages (d = 2, 4, 8) + suh/svh + 16 B global store.
+    static_assert(RH_THREADS == 256, "WMMA reconstruct_had_tile requires 8 waves");
+    typedef _Float16 rh_half8_t  __attribute__((ext_vector_type(8)));
+    typedef _Float16 rh_half16_t __attribute__((ext_vector_type(16)));
+    typedef float    rh_float8_t __attribute__((ext_vector_type(8)));
+#if defined(__GFX12__)
+    using rh_frag_t = rh_half8_t;
+#else
+    using rh_frag_t = rh_half16_t;
+#endif
+    auto rh_pack_h2 = [](float a, float b) -> uint32_t
+    {
+        __half2 h = __floats2half2_rn(a, b);
+        return *reinterpret_cast<const uint32_t*>(&h);
+    };
+
+    union SharedBuf
+    {
+        struct
+        {
+            uint32_t packed[8][8][packed_size / 2];
+            half2 stage[8][16][8];
+        } p1;
+        uint4 tile_u4[128 * 16];
+    };
+    __shared__ SharedBuf smem;
+
+    constexpr unsigned j_int4 = packed_size / 8;
+    for (unsigned u = (unsigned) t; u < 64u * j_int4; u += RH_THREADS)
+    {
+        unsigned j = u / (8u * j_int4);
+        unsigned r = u % (8u * j_int4);
+        const uint16_t* gp = g_packed +
+            ((size_t) ((kb * 8 + (int) j) * packed_blocks_n + packed_n_offset + n)) * packed_size;
+        ((int4*) smem.p1.packed[j])[r] = ((const int4*) gp)[r];
+    }
+    __syncthreads();
+
+    // Symmetric H_16 / 4 constant fragment (reused as A for Stage 1 and B for Stage 2)
+    rh_frag_t h16;
+    {
+        const unsigned idx = unsigned(lane_id) & 15u;
+#if defined(__GFX12__)
+        const unsigned k0 = (unsigned(lane_id) & 16u) >> 1;
+        #pragma unroll
+        for (unsigned k = 0; k < 8u; ++k)
+            h16[k] = (__popc(idx & (k0 + k)) & 1u) ? (_Float16)(-0.25f) : (_Float16)(0.25f);
+#else
+        #pragma unroll
+        for (unsigned k = 0; k < 16u; ++k)
+            h16[k] = (__popc(idx & k) & 1u) ? (_Float16)(-0.25f) : (_Float16)(0.25f);
+#endif
+    }
+
+    const DqLaneMeta<K, HALF> dq_meta(lane_id);
+    const int wn = warp_id;
+    const int dc = lane_id >> 2;
+    const int dg = lane_id & 3;
+    const int lane16 = lane_id & 15;
+    const int half_wave = lane_id >> 4;
+    const bool hi_wave = (lane_id >= 16);
+
+    half2 reg[8][4];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j)
+    {
+        register FragB frag[2];
+        dq_dispatch_pre<K, cb, HALF>(smem.p1.packed[j][wn], dq_meta, frag[0], frag[1]);
+
+        // FragB is already column-major (consecutive rows per column): write W^T to wave-private LDS
+        smem.p1.stage[wn][dc    ][dg    ] = frag[0][0];
+        smem.p1.stage[wn][dc    ][dg + 4] = frag[0][1];
+        smem.p1.stage[wn][dc + 8][dg    ] = frag[1][0];
+        smem.p1.stage[wn][dc + 8][dg + 4] = frag[1][1];
+        __syncwarp();
+
+        // Load B = W (column lane16 of W)
+        rh_frag_t wb;
+        const uint4* sp = reinterpret_cast<const uint4*>(smem.p1.stage[wn][lane16]);
+#if defined(__GFX12__)
+        *reinterpret_cast<uint4*>(&wb) = sp[half_wave];
+        rh_float8_t u = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        u = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(wb, h16, u);
+        rh_half8_t au;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) au[i] = (_Float16) u[i];
+        rh_float8_t v = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        v = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(h16, au, v);
+#else
+        uint4* wbp = reinterpret_cast<uint4*>(&wb);
+        wbp[0] = sp[0];
+        wbp[1] = sp[1];
+        rh_float8_t u = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        u = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(wb, h16, u);
+
+        // Repack Stage-1 C (even cols in L<16, odd in L>=16) -> full 16-half A for Stage 2
+        const uint32_t up0 = rh_pack_h2(u[0], u[1]);
+        const uint32_t up1 = rh_pack_h2(u[2], u[3]);
+        const uint32_t up2 = rh_pack_h2(u[4], u[5]);
+        const uint32_t up3 = rh_pack_h2(u[6], u[7]);
+        const uint32_t uq0 = __shfl_xor_sync(0xffffffffu, up0, 16);
+        const uint32_t uq1 = __shfl_xor_sync(0xffffffffu, up1, 16);
+        const uint32_t uq2 = __shfl_xor_sync(0xffffffffu, up2, 16);
+        const uint32_t uq3 = __shfl_xor_sync(0xffffffffu, up3, 16);
+        const uint32_t ev0 = hi_wave ? uq0 : up0, od0 = hi_wave ? up0 : uq0;
+        const uint32_t ev1 = hi_wave ? uq1 : up1, od1 = hi_wave ? up1 : uq1;
+        const uint32_t ev2 = hi_wave ? uq2 : up2, od2 = hi_wave ? up2 : uq2;
+        const uint32_t ev3 = hi_wave ? uq3 : up3, od3 = hi_wave ? up3 : uq3;
+        rh_half16_t au;
+        uint32_t* aup = reinterpret_cast<uint32_t*>(&au);
+        aup[0] = __byte_perm(ev0, od0, 0x5410u);
+        aup[1] = __byte_perm(ev0, od0, 0x7632u);
+        aup[2] = __byte_perm(ev1, od1, 0x5410u);
+        aup[3] = __byte_perm(ev1, od1, 0x7632u);
+        aup[4] = __byte_perm(ev2, od2, 0x5410u);
+        aup[5] = __byte_perm(ev2, od2, 0x7632u);
+        aup[6] = __byte_perm(ev3, od3, 0x5410u);
+        aup[7] = __byte_perm(ev3, od3, 0x7632u);
+
+        rh_float8_t v = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        v = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(h16, au, v);
+#endif
+        reg[j][0] = __floats2half2_rn(v[0], v[1]);
+        reg[j][1] = __floats2half2_rn(v[2], v[3]);
+        reg[j][2] = __floats2half2_rn(v[4], v[5]);
+        reg[j][3] = __floats2half2_rn(v[6], v[7]);
+    }
+    __syncthreads();
+
+    // Stage 3: in-register Sylvester H_8 / 4 across j = 0..7
+    const half2 quarter2 = __float2half2_rn(0.25f);
+    #pragma unroll
+    for (int k = 0; k < 4; ++k)
+    {
+        half2 t0 = __hadd2(reg[0][k], reg[1][k]), t1 = __hsub2(reg[0][k], reg[1][k]);
+        half2 t2 = __hadd2(reg[2][k], reg[3][k]), t3 = __hsub2(reg[2][k], reg[3][k]);
+        half2 t4 = __hadd2(reg[4][k], reg[5][k]), t5 = __hsub2(reg[4][k], reg[5][k]);
+        half2 t6 = __hadd2(reg[6][k], reg[7][k]), t7 = __hsub2(reg[6][k], reg[7][k]);
+
+        half2 u0 = __hadd2(t0, t2), u2 = __hsub2(t0, t2);
+        half2 u1 = __hadd2(t1, t3), u3 = __hsub2(t1, t3);
+        half2 u4 = __hadd2(t4, t6), u6 = __hsub2(t4, t6);
+        half2 u5 = __hadd2(t5, t7), u7 = __hsub2(t5, t7);
+
+        reg[0][k] = __hmul2(__hadd2(u0, u4), quarter2);
+        reg[4][k] = __hmul2(__hsub2(u0, u4), quarter2);
+        reg[1][k] = __hmul2(__hadd2(u1, u5), quarter2);
+        reg[5][k] = __hmul2(__hsub2(u1, u5), quarter2);
+        reg[2][k] = __hmul2(__hadd2(u2, u6), quarter2);
+        reg[6][k] = __hmul2(__hsub2(u2, u6), quarter2);
+        reg[3][k] = __hmul2(__hadd2(u3, u7), quarter2);
+        reg[7][k] = __hmul2(__hsub2(u3, u7), quarter2);
+    }
+
+    // Store Stage-3 outputs as swizzled uint4 rows into smem.tile_u4
+    #pragma unroll
+    for (int j = 0; j < 8; ++j)
+    {
+        const uint32_t p0 = *reinterpret_cast<const uint32_t*>(&reg[j][0]);
+        const uint32_t p1 = *reinterpret_cast<const uint32_t*>(&reg[j][1]);
+        const uint32_t p2 = *reinterpret_cast<const uint32_t*>(&reg[j][2]);
+        const uint32_t p3 = *reinterpret_cast<const uint32_t*>(&reg[j][3]);
+#if defined(__GFX12__)
+        const uint4 out_u4 = make_uint4(p0, p1, p2, p3);
+#else
+        const uint32_t keep0 = hi_wave ? p2 : p0;
+        const uint32_t keep1 = hi_wave ? p3 : p1;
+        const uint32_t send0 = hi_wave ? p0 : p2;
+        const uint32_t send1 = hi_wave ? p1 : p3;
+        const uint32_t peer0 = __shfl_xor_sync(0xffffffffu, send0, 16);
+        const uint32_t peer1 = __shfl_xor_sync(0xffffffffu, send1, 16);
+        const uint32_t ev0 = hi_wave ? peer0 : keep0;
+        const uint32_t ev1 = hi_wave ? peer1 : keep1;
+        const uint32_t od0 = hi_wave ? keep0 : peer0;
+        const uint32_t od1 = hi_wave ? keep1 : peer1;
+        const uint4 out_u4 = make_uint4(
+            __byte_perm(ev0, od0, 0x5410u),
+            __byte_perm(ev0, od0, 0x7632u),
+            __byte_perm(ev1, od1, 0x5410u),
+            __byte_perm(ev1, od1, 0x7632u));
+#endif
+        const int R = j * 16 + lane16;
+        smem.tile_u4[R * 16 + ((wn * 2 + half_wave) ^ (R & 7))] = out_u4;
+    }
+    __syncthreads();
+
+    // Stage 4: Sylvester H_8 / 2 across wn = q >> 1 (3 HFMA2 DPP/shfl_xor stages) + suh/svh + 16B store
+    const int row_half = half_wave;
+    const int q = lane16;
+    const half2 sgn2 = (lane_id & 2) ? __float2half2_rn(-1.0f) : __float2half2_rn(1.0f);
+    const half2 sgn4 = (lane_id & 4) ? __float2half2_rn(-1.0f) : __float2half2_rn(1.0f);
+    const half2 sgn8 = (lane_id & 8) ? __float2half2_rn(-1.0f) : __float2half2_rn(1.0f);
+    const half2 half2_val = __float2half2_rn(0.5f);
+    const uint4 sv_u4 = ((const uint4*) (svh + nb * 128))[q];
+    const half2 sv0 = *reinterpret_cast<const half2*>(&sv_u4.x);
+    const half2 sv1 = *reinterpret_cast<const half2*>(&sv_u4.y);
+    const half2 sv2 = *reinterpret_cast<const half2*>(&sv_u4.z);
+    const half2 sv3 = *reinterpret_cast<const half2*>(&sv_u4.w);
+
+    #pragma unroll
+    for (int rr = 0; rr < 8; ++rr)
+    {
+        const int R = warp_id * 16 + rr * 2 + row_half;
+        const uint4 raw = smem.tile_u4[R * 16 + (q ^ (R & 7))];
+        half2 h0 = *reinterpret_cast<const half2*>(&raw.x);
+        half2 h1 = *reinterpret_cast<const half2*>(&raw.y);
+        half2 h2 = *reinterpret_cast<const half2*>(&raw.z);
+        half2 h3 = *reinterpret_cast<const half2*>(&raw.w);
+
+        h0 = __hfma2(h0, sgn2, __shfl_xor_sync(0xffffffffu, h0, 2));
+        h1 = __hfma2(h1, sgn2, __shfl_xor_sync(0xffffffffu, h1, 2));
+        h2 = __hfma2(h2, sgn2, __shfl_xor_sync(0xffffffffu, h2, 2));
+        h3 = __hfma2(h3, sgn2, __shfl_xor_sync(0xffffffffu, h3, 2));
+
+        h0 = __hfma2(h0, sgn4, __shfl_xor_sync(0xffffffffu, h0, 4));
+        h1 = __hfma2(h1, sgn4, __shfl_xor_sync(0xffffffffu, h1, 4));
+        h2 = __hfma2(h2, sgn4, __shfl_xor_sync(0xffffffffu, h2, 4));
+        h3 = __hfma2(h3, sgn4, __shfl_xor_sync(0xffffffffu, h3, 4));
+
+        h0 = __hfma2(h0, sgn8, __shfl_xor_sync(0xffffffffu, h0, 8));
+        h1 = __hfma2(h1, sgn8, __shfl_xor_sync(0xffffffffu, h1, 8));
+        h2 = __hfma2(h2, sgn8, __shfl_xor_sync(0xffffffffu, h2, 8));
+        h3 = __hfma2(h3, sgn8, __shfl_xor_sync(0xffffffffu, h3, 8));
+
+        const half2 su2 = __hmul2(__half2half2(suh[kb * 128 + R]), half2_val);
+        const half2 o0 = __hmul2(__hmul2(h0, su2), sv0);
+        const half2 o1 = __hmul2(__hmul2(h1, su2), sv1);
+        const half2 o2 = __hmul2(__hmul2(h2, su2), sv2);
+        const half2 o3 = __hmul2(__hmul2(h3, su2), sv3);
+        uint4 out;
+        out.x = *reinterpret_cast<const uint32_t*>(&o0);
+        out.y = *reinterpret_cast<const uint32_t*>(&o1);
+        out.z = *reinterpret_cast<const uint32_t*>(&o2);
+        out.w = *reinterpret_cast<const uint32_t*>(&o3);
+        ((uint4*) (g_unpacked + (size_t) (kb * 128 + R) * row_len + nb * 128))[q] = out;
+    }
+#else
     __shared__ uint32_t s_packed[8][8][packed_size / 2];
     __shared__ half2 stile[128 * 64];
 
@@ -239,23 +628,29 @@ void reconstruct_had_tile
         return R * 64 + (q ^ ((R >> 2) & 31)) * 2 + p;
     };
 
-    constexpr int j_int4 = packed_size / 8;
-    for (int u = t; u < 8 * 8 * j_int4; u += RH_THREADS)
+    constexpr unsigned j_int4 = packed_size / 8;
+    for (unsigned u = (unsigned) t; u < 64u * j_int4; u += RH_THREADS)
     {
-        int j = u / (8 * j_int4);
-        int r = u % (8 * j_int4);
+        unsigned j = u / (8u * j_int4);
+        unsigned r = u % (8u * j_int4);
         const uint16_t* gp = g_packed +
-            ((size_t) ((kb * 8 + j) * packed_blocks_n + packed_n_offset + n)) * packed_size;
+            ((size_t) ((kb * 8 + (int) j) * packed_blocks_n + packed_n_offset + n)) * packed_size;
         ((int4*) s_packed[j])[r] = ((const int4*) gp)[r];
     }
     __syncthreads();
 
+    const DqLaneMeta<K, HALF> dq_meta(lane_id);
+    const int r0_base = (lane_id & 3) << 1;
+    const int c0 = lane_id >> 3;
+    const int wn = warp_id & 7;
+    const int q0 = (wn * 8 + c0) >> 1, p0 = c0 & 1;
+    const int q1 = (wn * 8 + c0 + 4) >> 1, p1 = c0 & 1;
+
     for (int jj = 0; jj < 8 * 8 / (RH_THREADS / 32); ++jj)
     {
-        int j = (warp_id / 8) * (8 / (RH_THREADS / 256)) + jj;
-        int wn = warp_id % 8;
+        int j = (warp_id >> 3) * (8 / (RH_THREADS / 256)) + jj;
         register FragB frag[2];
-        dq_dispatch<K, cb, HALF>(s_packed[j][wn], lane_id * 8, frag[0], frag[1]);
+        dq_dispatch_pre<K, cb, HALF>(s_packed[j][wn], dq_meta, frag[0], frag[1]);
 
         half2 n0 = __shfl_down_sync(0xFFFFFFFF, frag[0][0], 4, 32);
         half2 n1 = __shfl_down_sync(0xFFFFFFFF, frag[0][1], 4, 32);
@@ -272,13 +667,10 @@ void reconstruct_had_tile
             half2 m5 = __halves2half2(__high2half(frag[1][0]), __high2half(n2));
             half2 m6 = __halves2half2(__low2half(frag[1][1]), __low2half(n3));
             half2 m7 = __halves2half2(__high2half(frag[1][1]), __high2half(n3));
-            int r0 = j * 16 + (lane_id % 4) * 2;
+            int r0 = (j << 4) + r0_base;
             int r1 = r0 + 1;
             int r2 = r0 + 8;
             int r3 = r0 + 9;
-            int c0 = lane_id / 8;
-            int q0 = (wn * 8 + c0) >> 1, p0 = c0 & 1;
-            int q1 = (wn * 8 + c0 + 4) >> 1, p1 = c0 & 1;
             stile[tix(r0, q0, p0)] = m0;
             stile[tix(r1, q0, p0)] = m1;
             stile[tix(r2, q0, p0)] = m2;
@@ -359,6 +751,7 @@ void reconstruct_had_tile
         v.y = __hmul2(__hmul2(h23, su2), sv4.y);
         *((half4*) (g_unpacked + (size_t) (kb * 128 + R) * row_len + nb * 128 + lane_id * 4)) = v;
     }
+#endif
 }
 
 
@@ -468,7 +861,6 @@ void reconstruct_had_slice
     if (unpacked.numel() == 0)
         return;
 
-    dim3 blockDim(256);
     dim3 gridDim(unpacked.size(1) / 128, unpacked.size(0) / 128);
 
     int cbi = K - 1;
@@ -627,4 +1019,169 @@ void reconstruct_batch
         (size_t) k * n
     );
     cuda_check(cudaPeekAtLastError());
+}
+
+// Global weight scale for mul1 reconstruct_int8_slice:
+// exact codebook is (byte_sum - 510.2683) * K_INV with K_INV = 1774 / 262144.
+// q = (byte_sum - 509) >> 2 maps [0, 1020] -> [-128, 127] with bin center 4*q + 510.5, zero clipping.
+static constexpr float RECON_INT8_SCALE_MUL1 = 4.0f * (1774.0f / 262144.0f);
+
+__device__ __forceinline__ uint32_t mul1_to_i8_byte(uint32_t w)
+{
+#if defined(USE_ROCM)
+    uint32_t prod;
+#if defined(__GFX10__) || defined(__GFX11__) || defined(__GFX12__)
+    // Full-rate 16x32 multiply on RDNA (replaces quarter-rate v_mul_lo_u32)
+    constexpr uint32_t k_hi = 0x83DC0000u;
+    constexpr uint32_t c_lo = 0xD12Du;
+    uint32_t r;
+    asm ("v_pk_mul_lo_u16 %0, %1, %2 op_sel_hi:[0,1]" : "=v"(r) : "v"(w), "s"(k_hi));
+    asm ("v_mad_u32_u16 %0, %1, %2, %3" : "=v"(prod) : "v"(w), "s"(c_lo), "v"(r));
+#else
+    prod = w * 0x83DCD12Du;
+#endif
+    int s = (int) __builtin_amdgcn_sad_u8(prod, 0u, 0u) - 509;
+    return (uint32_t) (s >> 2);
+#else
+    uint32_t prod = w * 0x83DCD12Du;
+    int s;
+    asm ("dp4a.u32.s32 %0, %1, %2, %3;" : "=r"(s) : "r"(prod), "r"(0x01010101u), "r"(-509));
+    return (uint32_t) (s >> 2);
+#endif
+}
+
+// Reconstruct a 128 (K) x 32 (N) mul1 block directly into transposed [N_slice, K] int8 (row-major).
+// Each of 8 warps loads and decodes 2 adjacent 16x16 n-tiles for one k-tile j = warp_id,
+// packs 4 contiguous k-bytes via a 1-lane shuffle, stages into bank-conflict-free s_out[32][36],
+// and all 256 threads issue one coalesced 16-byte int4 store (full 128-byte cache lines per row).
+template <int K, bool HALF = false>
+__global__ __launch_bounds__(256)
+void reconstruct_int8_kernel
+(
+    int8_t* __restrict__ g_unpacked,
+    const uint16_t* __restrict__ g_packed,
+    int packed_blocks_n,
+    int packed_n_offset,
+    int size_k
+)
+{
+    constexpr int packed_size = 16 * K + (HALF ? 8 : 0);
+    constexpr int row_int4 = 2 * (packed_size / 8);  // <= 32 for all K <= 8
+
+    int t = threadIdx.x;
+    int lane_id = t & 31;
+    int warp_id = t >> 5;
+    int kb = blockIdx.y;
+    int nb = blockIdx.x;
+
+    __shared__ uint32_t s_packed[8][2][packed_size / 2];
+    __shared__ uint32_t s_out[32][36];  // 32 rows x 128 B (padded to 144 B -> zero bank conflicts, 16B aligned)
+
+    // Each warp loads its own k-tile (2 adjacent n-tiles, contiguous in memory)
+    const uint16_t* gp = g_packed +
+        ((size_t) (kb * 8 + warp_id) * packed_blocks_n + packed_n_offset + nb * 2) * packed_size;
+    if (lane_id < row_int4)
+        ((int4*) s_packed[warp_id])[lane_id] = ((const int4*) gp)[lane_id];
+    __syncwarp();
+
+    const DqLaneMeta<K, HALF> dq_meta(lane_id);
+    const int col0 = lane_id >> 2;
+    const int k_u32_0 = warp_id * 4 + ((lane_id & 2) >> 1);
+    const int k_u32_1 = k_u32_0 + 2;
+
+    #pragma unroll
+    for (int ni = 0; ni < 2; ++ni)
+    {
+        uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
+        dq_extract_w8_pre<K, HALF>(s_packed[warp_id][ni], dq_meta, w0, w1, w2, w3, w4, w5, w6, w7);
+        uint32_t p01 = __byte_perm(mul1_to_i8_byte(w0), mul1_to_i8_byte(w1), 0x0040u);
+        uint32_t p23 = __byte_perm(mul1_to_i8_byte(w2), mul1_to_i8_byte(w3), 0x0040u);
+        uint32_t p45 = __byte_perm(mul1_to_i8_byte(w4), mul1_to_i8_byte(w5), 0x0040u);
+        uint32_t p67 = __byte_perm(mul1_to_i8_byte(w6), mul1_to_i8_byte(w7), 0x0040u);
+
+        uint32_t q01 = __shfl_down_sync(0xFFFFFFFFu, p01, 1, 32);
+        uint32_t q23 = __shfl_down_sync(0xFFFFFFFFu, p23, 1, 32);
+        uint32_t q45 = __shfl_down_sync(0xFFFFFFFFu, p45, 1, 32);
+        uint32_t q67 = __shfl_down_sync(0xFFFFFFFFu, p67, 1, 32);
+
+        if (!(lane_id & 1))
+        {
+            int row_n0 = ni * 16 + col0;
+            int row_n1 = row_n0 + 8;
+            s_out[row_n0][k_u32_0] = __byte_perm(p01, q01, 0x5410u);
+            s_out[row_n0][k_u32_1] = __byte_perm(p23, q23, 0x5410u);
+            s_out[row_n1][k_u32_0] = __byte_perm(p45, q45, 0x5410u);
+            s_out[row_n1][k_u32_1] = __byte_perm(p67, q67, 0x5410u);
+        }
+    }
+    __syncthreads();
+
+    int row_n = t >> 3;
+    int vec_k = t & 7;
+    int4 val = ((const int4*) s_out[row_n])[vec_k];
+    int4* dst = ((int4*) g_unpacked) + (size_t) (nb * 32 + row_n) * (size_k >> 4) + (kb * 8 + vec_k);
+    *dst = val;
+}
+
+constexpr auto reconstruct_int8_kernel_instances = std::array
+{
+    reconstruct_int8_kernel<1>, reconstruct_int8_kernel<2>, reconstruct_int8_kernel<3>, reconstruct_int8_kernel<4>,
+    reconstruct_int8_kernel<5>, reconstruct_int8_kernel<6>, reconstruct_int8_kernel<7>, reconstruct_int8_kernel<8>,
+    reconstruct_int8_kernel<1, true>, reconstruct_int8_kernel<2, true>, reconstruct_int8_kernel<3, true>
+};
+
+float reconstruct_int8_slice
+(
+    at::Tensor unpacked,
+    at::Tensor packed,
+    float K_,
+    bool mcg,
+    bool mul1,
+    int64_t n_offset
+)
+{
+    const at::cuda::OptionalCUDAGuard device_guard(unpacked.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    const BitsK bk = bits_from_K(K_);
+    const int K = bk.bits;
+    TORCH_CHECK(mul1 && !mcg, "reconstruct_int8_slice: requires the mul1 codebook");
+    TORCH_CHECK_DTYPE(unpacked, kChar);
+    TORCH_CHECK_DIM(unpacked, 2);
+    TORCH_CHECK(unpacked.is_contiguous(), "reconstruct_int8_slice: unpacked must be contiguous [N_slice, K]");
+    TORCH_CHECK_SHAPES(unpacked, 1, packed, 0, 16);
+    TORCH_CHECK_SIZE(packed, 2, 16 * K + (bk.half ? 8 : 0));
+
+    int size_n = (int) unpacked.size(0);
+    int size_k = (int) unpacked.size(1);
+    int packed_cols = (int) packed.size(1);
+
+    TORCH_CHECK(size_k % 128 == 0, "reconstruct_int8_slice: K must be divisible by 128");
+    TORCH_CHECK(size_n % 32 == 0, "reconstruct_int8_slice: N_slice must be divisible by 32");
+    TORCH_CHECK(n_offset % 32 == 0, "reconstruct_int8_slice: n_offset must be divisible by 32");
+    TORCH_CHECK(n_offset >= 0, "reconstruct_int8_slice: n_offset must be non-negative");
+    TORCH_CHECK(n_offset + size_n <= packed.size(1) * 16, "reconstruct_int8_slice: slice exceeds packed bounds");
+
+    if (unpacked.numel() == 0)
+        return RECON_INT8_SCALE_MUL1;
+
+    int packed_n_offset = (int) (n_offset / 16);
+    dim3 blockDim(256);
+    dim3 gridDim(size_n / 32, size_k / 128);
+
+    int cbi = bk.half ? (8 + K - 1) : (K - 1);
+    TORCH_CHECK(cbi >= 0 && cbi < (int) reconstruct_int8_kernel_instances.size(),
+                "kernel index out of range: ", cbi);
+
+    auto fn = reconstruct_int8_kernel_instances[cbi];
+    fn<<<gridDim, blockDim, 0, stream>>>
+    (
+        (int8_t*) unpacked.data_ptr(),
+        (const uint16_t*) packed.data_ptr(),
+        packed_cols,
+        packed_n_offset,
+        size_k
+    );
+    cuda_check(cudaPeekAtLastError());
+    return RECON_INT8_SCALE_MUL1;
 }

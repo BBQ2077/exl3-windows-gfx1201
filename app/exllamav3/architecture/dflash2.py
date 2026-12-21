@@ -2,6 +2,7 @@ from __future__ import annotations
 from typing_extensions import override
 import torch
 import weakref
+import os
 
 from ..cache import Cache
 from ..model.config import no_default
@@ -33,6 +34,35 @@ from ..util.device_copy import to_device
 #   - Proposals are the greedy selector path (T-independent), verified by the
 #     stock accept-while-match rule — trivially lossless at every temperature
 #     (per-position output marginal equals the target distribution).
+
+
+def resolve_df2_hc_tap(config, target):
+    """Return the verifier tap for gated residual streams, never for ordinary/looped blocks."""
+    from ..modules.hyperconnections import GatedResidual
+    if not any(isinstance(getattr(m, "attn_hc", None), GatedResidual)
+               for m in (getattr(target, "modules", None) or ())):
+        return None
+    cfg = getattr(config, "config_dict", {}) or {}
+    nested = cfg.get("dflash_config") or {}
+    aliases = {"hc_mean": "hc_mean", "layer_input": "hc_mean", "attn_mix": "hc_mix",
+               "hc_mix": "hc_mix", "attn_input": "hc_mix", "block_input": "hc_mix"}
+    override = os.environ.get("EXL3_DFLASH2_TAP", "auto").strip().lower()
+    values = [str(d[k]).strip().lower() for d in (cfg, nested)
+              for k in ("aux_hidden_state", "feature_tap_mode") if d.get(k)]
+    if override != "auto":
+        values = [override]
+    modes = {aliases.get(v) for v in values if v != "auto"}
+    if None in modes or len(modes) > 1:
+        raise ValueError(f"DFlash2: ambiguous or unknown feature tap {values}; select hc_mean or hc_mix")
+    if modes:
+        return modes.pop()
+    # Original Flash-Next checkpoints predate the feature field. Other GatedResidual
+    # targets retain 1.7.5's successor mix when the checkpoint supplies no hint.
+    tc = target.config
+    if (getattr(tc, "arch_string", None) == "Qwen4ExpForConditionalGeneration"
+            and tc.hidden_size == 2560 and tc.num_hidden_layers == 48):
+        return "hc_mean"
+    return "hc_mix"
 
 
 class DFlash2Config(DFlashConfig):
@@ -68,6 +98,13 @@ class DFlash2Config(DFlashConfig):
             [float, int], ["dflash_config->output_multiplier", "output_multiplier"], 1.0))
         self.final_logit_softcapping = float(self.read_cfg(
             [float, int], ["dflash_config->final_logit_softcapping", "final_logit_softcapping"], 0.0))
+        # Where the selector softcaps: on the unary logits before the pairwise correction is added (the
+        # original DFlash2 release), or on the corrected score (Inkling-2-Mini-DFlash2). The walk is an argmax
+        # and the softcap is monotonic, so "after_correction" walks the uncapped logits and caps confidence
+        self.selector_softcap_mode = self.read_cfg(
+            str, ["dflash_config->selector_softcap_mode", "selector_softcap_mode"], "before_correction")
+        assert self.selector_softcap_mode in ("before_correction", "after_correction"), \
+            "DFlash2 selector_softcap_mode must be before_correction or after_correction"
         assert 0 < self.conv_kernel_size <= self.block_size, \
             "DFlash2 conv_kernel_size must be positive and no larger than block_size"
         assert self.conv_group_size > 0 and self.hidden_size % self.conv_group_size == 0, \
@@ -238,7 +275,7 @@ class DFlash2Model(Model):
         })
 
 
-    def attach_to(self, target):
+    def _resolve_target(self, target) -> tuple[dict, int]:
         if target.config.vocab_size != self.config.vocab_size:
             raise ValueError(
                 f"DFlash2 vocabulary size {self.config.vocab_size} does not match "
@@ -253,9 +290,68 @@ class DFlash2Model(Model):
             raise ValueError("DFlash2 mask_token_id is outside the target vocabulary")
         if target.logit_layer_idx is None:
             raise ValueError("DFlash2 target has no compatible LM head")
-        if any(not 0 <= layer_id < target.config.num_hidden_layers
-               for layer_id in self.config.target_layer_ids):
+        # A looped target runs some layers more than once. Targets defining loop_tap_exports
+        # (Nanbeige) map 0-based virtual layer ids directly to (layer, instance) exports;
+        # otherwise looped targets follow Inkling2's 1-based execution taps ending at final norm.
+        loop_map = getattr(target.config, "loop_layer_map", None)
+        visits = loop_map() if loop_map is not None else None
+        verifier = {"export_state_layers": set(self.config.target_layer_ids)}
+        embed_modules = 1
+        if visits:
+            loop_taps = getattr(target.config, "loop_tap_exports", None)
+            if loop_taps is not None:
+                exports = loop_taps(list(self.config.target_layer_ids))
+                verifier = {"export_state_layers": set(exports)}
+                embed_norm = target.modules[1] if len(target.modules) > 1 else None
+                if isinstance(embed_norm, RMSNorm) and embed_norm.key.endswith("embed_norm"):
+                    if getattr(target, "loaded_tp", False):
+                        raise NotImplementedError("DFlash2: looped targets with embedding norm are not supported in TP mode")
+                    embed_modules = 2
+            else:
+                from .inkling2_loop_mtp import inkling2_tap_exports
+                norm = target.modules[target.logit_layer_idx - 1] if target.logit_layer_idx > 0 else None
+                if not isinstance(norm, RMSNorm):
+                    raise ValueError("DFlash2: the looped target has no final norm before its head")
+                try:
+                    exports = inkling2_tap_exports(visits, list(self.config.target_layer_ids))
+                except AssertionError as e:
+                    raise ValueError(str(e)) from e
+                verifier = {
+                    "export_state_layers": set(exports),
+                    "export_state_norm_keys": {norm.key},
+                }
+                # The anchor and mask tokens enter as the target embeds them, through its embedding norm
+                # (Inkling2LoopModel: Embedding, embed_norm, then the block-state expansion)
+                embed_norm = target.modules[1] if len(target.modules) > 1 else None
+                if not (isinstance(embed_norm, RMSNorm) and embed_norm.key.endswith("embed_norm")):
+                    raise ValueError("DFlash2: the looped target has no embedding norm after its embedding table")
+                if getattr(target, "loaded_tp", False):
+                    raise NotImplementedError("DFlash2: looped targets with embedding norm are not supported in TP mode")
+                embed_modules = 2
+        elif any(not 0 <= layer_id < target.config.num_hidden_layers
+                 for layer_id in self.config.target_layer_ids):
             raise ValueError("DFlash2 target_layer_ids contains a layer outside the target model")
+        if not visits:
+            tap = resolve_df2_hc_tap(self.config, target)
+            if tap is not None:
+                verifier["df2_hc_tap"] = tap
+        return verifier, embed_modules
+
+
+    def verifier_params_for(self, target) -> dict:
+        """Resolved draft_verifier_params for target (used by autosplit before attach_to runs)"""
+        verifier, _ = self._resolve_target(target)
+        return verifier
+
+
+    def attach_to(self, target):
+        # Built from defaults on every attach and installed only once validated, so attaching to another
+        # target never keeps the previous one's taps or embedding modules
+        verifier, embed_modules = self._resolve_target(target)
+        self.draft_verifier_params.pop("export_state_norm_keys", None)
+        self.draft_verifier_params.pop("df2_hc_tap", None)
+        self.draft_verifier_params.update(verifier)
+        self.input_layer.embed_modules = embed_modules
         self.attached_model = weakref.ref(target)
         self.input_layer.attached_model = weakref.ref(target)
 
@@ -285,41 +381,74 @@ class DFlash2Model(Model):
         # The generator stages the block ids in pinned memory: upload without a host sync
         anchor = get_for_device(params, "dflash2_anchor_ids", dev)[:, -1]
         export_conf = params.get("export_draft_conf", False)
+        cap = self.config.final_logit_softcapping or 0.0
+        after = getattr(self.config, "selector_softcap_mode", "before_correction") == "after_correction"
+        # One rule on every head path (dense, sparse, tensor-parallel): the drafter's softcap goes on the unary
+        # logits before the selector's correction, or on the corrected score after it. The walk is an argmax and the
+        # softcap monotonic, so "after_correction" walks uncapped logits and caps only the exported confidence (if
+        # cap > 0). In "after_correction" or when cap > 0, a self-capping head (Inkling2) hands over raw logits so
+        # they are capped at most once by the drafter's rule; in "before_correction" with cap == 0, the head's own
+        # output is used as is
+        raw = after or cap > 0.0
+        topk_cap = 0.0 if after else cap
+        lm = target.modules[target.logit_layer_idx] if getattr(target, "modules", None) else None
+        # Targets like Muse Glimmer 1.5 fold output_multiplier (e.g. 1/sqrt(26) = 0.1961) into
+        # target.lm_head.pre_scale and final_logit_softcapping into lm_head.softcap, whereas the
+        # reference DFlash2 drafter calls bare target.lm_head (unscaled linear logits) and applies
+        # any dflash_config output_multiplier / final_logit_softcapping itself. Bypass target
+        # pre_scale whenever present so unary logits are never compressed or double-scaled relative
+        # to the selector's pairwise dot product (and bypass target softcap alongside it).
+        raw_unscaled = getattr(lm, "pre_scale", 1.0) != 1.0
+        if raw_unscaled:
+            raw = True
+            head_params = {"head_raw_logits": True, "head_raw_unscaled": True}
+        else:
+            head_params = {"head_raw_logits": True} if raw else {}
+        # The head's padding rows are not tokens (Inkling2 pads 200058 ids to 201024)
+        vocab_size = getattr(target.config, "unpadded_vocab_size", None) or target.config.vocab_size
         if target.loaded_tp:
             # Tensor-parallel target: each rank takes the selector's top-k over its vocabulary slice of
             # the head and the candidates are merged on the output device, so only k ids and scores per
             # row cross the ranks, never the logits. The drafter stays on one device
             staged = target.tp_producer.send(state[:, 1:].half())
             unary, cands = target.tp_dispatch_lm_head_topk(
-                (staged, {}), self.selector.top_k,
-                scale = self.config.output_multiplier, softcap = self.config.final_logit_softcapping or 0.0,
+                (staged, head_params), self.selector.top_k,
+                scale = self.config.output_multiplier, softcap = topk_cap,
+                vocab_size = vocab_size,
             )
             out, confidence = self.selector.walk_candidates(
                 to_device(state[:, 1:], dev), to_device(unary, dev), to_device(cands, dev), anchor,
                 return_confidence = export_conf,
             )
             if export_conf:
-                params["draft_conf"] = confidence
+                params["draft_conf"] = self._cap_conf(confidence, cap if after else 0.0)
             return out
 
-        lm = target.modules[target.logit_layer_idx]
-        logits = lm.prepare_for_device(state.half(), params)
-        logits = lm.forward(logits, params)
-
-        # Speculative sampling (the generator sets the job sampler's temperature): sampled walk plus its proposal
-        # distribution, verified by rejection sampling in the generator
-        spec_t = params.get("dflash2_temperature", 0.0)
-        if spec_t > 0.0:
-            out, q, cands = self.selector.walk_sample(
-                to_device(state[:, 1:], dev), to_device(logits[:, 1:], dev), anchor, spec_t,
-                vocab_size = target.config.vocab_size,
-                scale = self.config.output_multiplier,
-                softcap = self.config.final_logit_softcapping,
-                generator = params.get("dflash2_generator"),
+        sh = getattr(lm, "sparse_head", None)
+        flag = params.get("sparse_head") if sh is not None else None
+        # A subset smaller than the selector's top-k would hand it empty candidate slots: dense until it grows
+        if flag is True and sh.ready and sh.n_active >= self.selector.top_k:
+            # Draft-only sparse vocabulary subset: its top-k candidates go through the same selector walk
+            unary, cands = sh.topk(
+                lm.prepare_for_device(state[:, 1:].half(), params), self.selector.top_k,
+                scale = self.config.output_multiplier, softcap = topk_cap,
+                head_softcap = not raw, head_pre_scale = not raw_unscaled, vocab_size = vocab_size,
             )
-            params["dflash2_q"] = q
-            params["dflash2_cands"] = cands
-            return out
+            if cands.shape[-1] == self.selector.top_k:
+                out, confidence = self.selector.walk_candidates(
+                    to_device(state[:, 1:], dev), to_device(unary, dev), to_device(cands, dev), anchor,
+                    return_confidence = export_conf,
+                )
+                if export_conf:
+                    params["draft_conf"] = self._cap_conf(confidence, cap if after else 0.0)
+                return out
+        lm_params = dict(params, **head_params) if raw else params
+        logits = lm.prepare_for_device(state.half(), lm_params)
+        logits = lm.forward(logits, lm_params)
+        if flag == "probe":
+            full_ids = torch.argmax(logits[:, 1:, :vocab_size], dim = -1)
+            sparse_ids, _ = sh.argmax(lm.prepare_for_device(state[:, 1:].half(), params))
+            sh.record_probe(full_ids, sparse_ids)
         # [anchor, path...] and [0, score...] straight from the selector, in the block layout
         # the generator consumes. The head's padded width, the output multiplier and the
         # softcap (Gemma-class targets) are handled inside the selector's top-k. The state
@@ -328,13 +457,21 @@ class DFlash2Model(Model):
         out, confidence = self.selector.walk_block(
             to_device(state[:, 1:], dev), to_device(logits[:, 1:], dev), anchor,
             return_confidence = export_conf,
-            vocab_size = target.config.vocab_size,
+            vocab_size = vocab_size,
             scale = self.config.output_multiplier,
-            softcap = self.config.final_logit_softcapping,
+            softcap = topk_cap,
         )
         if export_conf:
-            params["draft_conf"] = confidence
+            params["draft_conf"] = self._cap_conf(confidence, cap if after else 0.0)
         return out
+
+
+    @staticmethod
+    def _cap_conf(confidence: torch.Tensor | None, cap: float) -> torch.Tensor | None:
+        # The winning scores in the trained (softcapped) scale when the walk ran on uncapped logits
+        if confidence is None or cap <= 0.0:
+            return confidence
+        return torch.tanh(confidence / cap) * cap
 
 
     def default_load_shape_dtype(self, chunk_size):
@@ -370,7 +507,7 @@ class DFlash2Model(Model):
         # Encoder norm (stored in DFlashInputLayer under a key that doesn't match the fc module
         # prefix), conv base kernels and selector codebooks: raw tensors outside any Linear
         tensors = dict(config.stc.list_tensors(prefix = cls.key_fc_norm))
-        tensors.update(config.stc.list_tensors(prefix = "candidate_selector."))
+        tensors.update(config.stc.list_tensors(prefix = "candidate_selector"))
         for idx in range(config.num_hidden_layers):
             for conv in ("attention_conv", "mlp_conv"):
                 tensors.update(config.stc.list_tensors(

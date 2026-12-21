@@ -12,15 +12,64 @@ def _pre_flag(name):
             return a.split('=', 1)[1]
     return None
 import sys
-# RDNA4 多列 WMMA GEMV（8～64 列）：server 預設開、64 列
+
+
+def _apply_model_defaults():
+    """server-defaults.json（runtime 根目錄，可不存在）：依模型資料夾名稱補預設參數，命令列已有的參數優先。
+    {"<模型資料夾名>": ["-mtp", "-ndt", "3"]}；-mtp 與 -dm 互斥：命令列有 -dm 時略過預設的 -mtp，有 -mtp 時略過預設的 -dm。
+    -dm 的相對路徑以主模型的上一層資料夾為準（草稿和主模型放在同一個模型資料夾）；草稿資料夾不存在時略過 -dm 和 -ndt。"""
+    import json
+    f = Path(__file__).resolve().parent / 'server-defaults.json'
+    if not f.is_file():
+        return
+    argv = sys.argv[1:]
+    model = next((argv[i + 1] for i, a in enumerate(argv[:-1]) if a in ('-m', '--model_dir')), None)
+    extra = json.loads(f.read_text(encoding='utf-8')).get(Path(model).name) if model else None
+    if not extra:
+        return
+    have = {a.split('=', 1)[0] for a in argv if a.startswith('-')}
+    groups, cur = [], None
+    for a in extra:
+        if a.startswith('-') and not a.lstrip('-').replace('.', '').isdigit():
+            cur = [a]
+            groups.append(cur)
+        elif cur is not None:
+            cur.append(a)
+    for g in groups:
+        if g[0] in ('-dm', '--draft_model_dir') and len(g) > 1:
+            d = Path(g[1])
+            if not d.is_absolute():
+                d = Path(model).resolve().parent / d
+            if d.is_dir():
+                g[1] = str(d)
+            else:
+                print(f'[EXL3] server-defaults.json：找不到草稿 {d}，只用主模型', flush=True)
+                groups = [x for x in groups if x[0] not in ('-dm', '--draft_model_dir', '-ndt', '--num_draft_tokens')]
+                break
+    added = []
+    for g in groups:
+        skip_mtp = g[0] in ('-mtp', '--mtp') and have & {'-dm', '--draft_model_dir'}
+        skip_dm = g[0] in ('-dm', '--draft_model_dir') and have & {'-mtp', '--mtp'}
+        if g[0] in have or skip_mtp or skip_dm:
+            continue
+        added += g
+    if added:
+        sys.argv[1:1] = added
+        print('[EXL3] server-defaults.json：' + ' '.join(added), flush=True)
+
+
+_apply_model_defaults()
+# RDNA4 1.7.5: 2–32 rows including sliced and half-bit projections.
 os.environ['EXL3_GEMV_WMMA'] = _pre_flag('--gemv-wmma') or os.environ.get('EXL3_GEMV_WMMA', '1')
-os.environ['EXL3_GEMV_MAX_M'] = _pre_flag('--gemv-max-m') or os.environ.get('EXL3_GEMV_MAX_M', '64')
+os.environ['EXL3_GEMV_MAX_M'] = str(min(32, max(1, int(_pre_flag('--gemv-max-m') or os.environ.get('EXL3_GEMV_MAX_M', '32')))))
 if _pre_flag('--gemv-wmma-tn'):
-    os.environ['EXL3_GEMV_WMMA_TN'] = _pre_flag('--gemv-wmma-tn')
+    print('[EXL3] RDNA4 WMMA 使用 1.7.5 的自動分塊，TN 參數僅供啟動相容。', flush=True)
+if _pre_flag('--dflash2-tap'):
+    os.environ['EXL3_DFLASH2_TAP'] = _pre_flag('--dflash2-tap')
 if _pre_flag('--dflash2-host-cb'):
     os.environ['EXL3_DFLASH2_HOST_CB'] = '1'
 if _pre_flag('--qc-staging-sliced'):
-    os.environ['EXL3_QC_STAGING_SLICED'] = '1'
+    os.environ['EXL3_QC_STAGING'] = '1'
 import base64
 import binascii
 from collections import OrderedDict
@@ -179,6 +228,17 @@ def resolve_reasoning(body, kwargs, default_effort, default_thinking, supported=
     return think, effort, requested
 
 
+def _generation_tag():
+    from jinja2.ext import Extension
+    class GenerationTag(Extension):
+        """{% generation %}...{% endgeneration %}: Hugging Face's assistant-mask marker; renders its body as is."""
+        tags = {'generation'}
+        def parse(self, parser):
+            next(parser.stream)
+            return parser.parse_statements(('name:endgeneration',), drop_needle=True)
+    return GenerationTag
+
+
 class HFTemplate:
     """Render a model's own chat_template with the same Jinja rules Hugging Face uses."""
     def __init__(self, source, bos, eos):
@@ -192,7 +252,7 @@ class HFTemplate:
             return json.dumps(x, indent=indent, separators=separators, sort_keys=sort_keys, ensure_ascii=ensure_ascii)
 
         env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True,
-                                            extensions=['jinja2.ext.loopcontrols'])
+                                            extensions=['jinja2.ext.loopcontrols', _generation_tag()])
         env.filters['tojson'] = tojson
         env.globals['raise_exception'] = raise_exception
         env.globals['strftime_now'] = lambda fmt: datetime.now().strftime(fmt)
@@ -294,7 +354,10 @@ def template_call(call):
             raise ValueError(f'tool_calls 的 arguments 不是合法 JSON：{exc}') from exc
     if not isinstance(args, dict):
         raise ValueError('tool_calls 的 arguments 必須是 JSON object')
-    return {'type': 'function', 'function': {'name': fn['name'], 'arguments': args}}
+    out = {'type': 'function', 'function': {'name': fn['name'], 'arguments': args}}
+    if isinstance(call.get('id'), str) and call['id']:
+        out['id'] = call['id']
+    return out
 
 
 def template_messages(messages, image=None):
@@ -310,7 +373,7 @@ def template_messages(messages, image=None):
         role = msg.get('role')
         if role not in ('system', 'user', 'assistant', 'tool'):
             raise ValueError('支援 system、user、assistant、tool 訊息')
-        m = {'role': role, 'content': text_content(msg.get('content'), image if role == 'user' else None)}
+        m = {'role': role, 'content': text_content(msg.get('content'), image)}
         if role == 'assistant':
             if isinstance(msg.get('reasoning_content'), str) and msg['reasoning_content']:
                 m['reasoning_content'] = msg['reasoning_content']
@@ -508,6 +571,218 @@ class ReasoningParser:
                 result.append(('reasoning_content' if self.reasoning else 'content', emit))
             break
         return result
+
+
+class RecipientParser:
+    """Muse Glimmer recipient-chain output: a turn is a chain of <|start|>assistant to=<recipient><|message|>...<|eom|>
+    messages. The first header follows the prompt's trailing <|start|>assistant as ' to=self<|message|>'.
+    to=self -> reasoning_content; to=user / to=commentary -> content; to=<function name> (or to=tool) -> a tool call
+    parsed from the message's <atem:function_calls>/<atem:invoke>/<atem:parameter> block. An atem block inside a
+    content message is pulled out as a tool call as well. Tool calls are only produced when the request defined tools.
+    Special tokens split across chunks are held back until complete."""
+    HEADER = re.compile(r'\s*(?:<\|start\|>assistant)?\s*to=([A-Za-z0-9_.\-]+)<\|message\|>')
+    ENDS = ('<|eom|>', '<|eot|>', '<|start|>assistant')
+    OPEN, CLOSE = '<atem:function_calls>', '</atem:function_calls>'
+    INVOKE = re.compile(r'<atem:invoke name="([^"]*)">(.*?)</atem:invoke>', re.S)
+    PARAM = re.compile(r'<atem:parameter name="([^"]*)">(.*?)</atem:parameter>', re.S)
+    HEADER_MAX = 64                                  # longest plausible header before giving up on it
+
+    def __init__(self, schemas=None):
+        self.buffer, self.channel, self.recipient = '', None, ''
+        self.schemas = schemas or None               # {function name: properties}; None = request had no tools
+        self.calls, self.inside, self.block = 0, False, ''
+
+    def _calls_from(self, inner, out):
+        """inner text of one <atem:function_calls> block -> tool_call pieces (returns how many were made)."""
+        made = 0
+        for inv in self.INVOKE.finditer(inner):
+            name = inv.group(1).strip() or self.recipient
+            props = (self.schemas.get(name) or {}) if self.schemas else {}
+            args = {}
+            for p in self.PARAM.finditer(inv.group(2)):
+                key = p.group(1).strip()
+                args[key] = tool_value(p.group(2), props.get(key))
+            out.append(('tool_call', {'index': self.calls, 'id': 'call_' + uuid.uuid4().hex[:24], 'type': 'function',
+                                      'function': {'name': name, 'arguments': json.dumps(args, ensure_ascii=False)}}))
+            self.calls += 1
+            made += 1
+        return made
+
+    def _flush_tool(self, body, out):
+        """A whole to=<function> message body: parse its atem block(s); if none parses, keep the text as content."""
+        if not self.schemas:
+            if body.strip():
+                out.append(('content', body))
+            return
+        made = 0
+        for m in re.finditer(re.escape(self.OPEN) + r'(.*?)' + re.escape(self.CLOSE), body, re.S):
+            made += self._calls_from(m.group(1), out)
+        if not made and body.strip():
+            out.append(('content', body))
+
+    def feed(self, text, final=False):
+        self.buffer += text
+        out = []
+        while True:
+            if self.channel is None:                 # expecting a message header
+                m = self.HEADER.match(self.buffer)
+                if m:
+                    self.recipient = m.group(1)
+                    if os.environ.get('EXL3_PARSER_DEBUG') == '1':
+                        sys.stderr.write(f'[EXL3][PARSER] recipient={self.recipient!r}\n')
+                    self.channel = ('reasoning_content' if self.recipient == 'self' else
+                                    'content' if self.recipient in ('user', 'commentary') else 'tool')
+                    self.buffer = self.buffer[m.end():]
+                    continue
+                if not final and len(self.buffer) < self.HEADER_MAX:
+                    break                            # may still become a header
+                rest = self.buffer.strip()
+                self.buffer = ''
+                if rest and not (rest.startswith('<|') and rest.endswith('|>')):
+                    out.append(('content', rest))    # not a header: keep as plain content
+                if final:
+                    break
+                self.channel = 'content'
+                continue
+            if self.channel == 'tool':               # whole message body goes to the tool-call parser
+                i, cut = -1, ''
+                for tag in self.ENDS:
+                    j = self.buffer.find(tag)
+                    if j >= 0 and (i < 0 or j < i):
+                        i, cut = j, tag
+                if i >= 0:
+                    self._flush_tool(self.buffer[:i], out)
+                    self.buffer = self.buffer[i + len(cut):]
+                    self.channel = None
+                    continue
+                if final:
+                    self._flush_tool(self.buffer, out)
+                    self.buffer, self.channel = '', None
+                    break
+                break                                # hold the body until its message ends
+            if self.channel == 'content' and self.inside:   # inside an atem block embedded in content
+                self.block += self.buffer
+                self.buffer = ''
+                j = self.block.find(self.CLOSE)
+                if j >= 0:
+                    inner, self.buffer = self.block[:j], self.block[j + len(self.CLOSE):]
+                    self.block, self.inside = '', False
+                    if not self._calls_from(inner, out):
+                        out.append(('content', self.OPEN + inner + self.CLOSE))
+                    continue
+                if final:                            # unclosed block: give it back as plain text
+                    out.append(('content', self.OPEN + self.block))
+                    self.block, self.inside = '', False
+                    self.channel = None
+                    break
+                break                                # hold until the closing tag arrives
+            tags = self.ENDS + ((self.OPEN,) if (self.channel == 'content' and self.schemas) else ())
+            hits = [(self.buffer.find(t), t) for t in tags if self.buffer.find(t) >= 0]
+            if hits:
+                j, tag = min(hits, key=lambda x: x[0])
+                if j:
+                    out.append((self.channel, self.buffer[:j]))
+                self.buffer = self.buffer[j + len(tag):]
+                if tag == self.OPEN:
+                    self.inside, self.block = True, ''
+                else:
+                    self.channel = None                  # message ended (or next header's <|start|>assistant consumed)
+                continue
+            if final:
+                if self.buffer:
+                    out.append((self.channel, self.buffer))
+                self.buffer, self.channel = '', None
+                break
+            keep = 0
+            for tag in tags:
+                for n in range(1, min(len(tag), len(self.buffer)) + 1):
+                    if self.buffer.endswith(tag[:n]):
+                        keep = max(keep, n)
+            emit = self.buffer[:-keep] if keep else self.buffer
+            self.buffer = self.buffer[-keep:] if keep else ''
+            if emit:
+                out.append((self.channel, emit))
+            break
+        return out
+
+
+class InklingParser:
+    """Inkling 2 output: a chain of messages <|message_model|>[tool name]<|content_TYPE|>...<|end_message|>, closed by
+    <|content_model_end_sampling|>. TYPE thinking -> reasoning_content, text -> content, invoke_tool_json -> a tool call
+    ({"name": ..., "args": {...}}). Special tokens split across chunks are held back until complete."""
+    TOKEN = re.compile(r'<\|[A-Za-z0-9_]+\|>')
+
+    def __init__(self):
+        self.buffer, self.mode, self.header, self.tool, self.calls = '', 'header', '', None, 0
+
+    def _text(self, text, out):
+        if not text:
+            return
+        if self.mode == 'reasoning':
+            out.append(('reasoning_content', text))
+        elif self.mode == 'content':
+            out.append(('content', text))
+        elif self.mode == 'tool':
+            self.tool[1].append(text)
+        elif self.mode == 'header':
+            self.header += text
+        elif text.strip():
+            out.append(('content', text))
+
+    def _close_tool(self, out):
+        name, parts = self.tool
+        body = ''.join(parts)
+        try:
+            data = json.loads(body)
+        except ValueError:
+            data = None
+        if isinstance(data, dict) and isinstance(data.get('args', {}), dict):
+            name = data.get('name') or name
+            args = data.get('args', {})
+            out.append(('tool_call', {'index': self.calls, 'id': 'call_' + uuid.uuid4().hex[:24], 'type': 'function',
+                                      'function': {'name': name, 'arguments': json.dumps(args, ensure_ascii=False)}}))
+            self.calls += 1
+        else:
+            out.append(('content', body))
+        self.tool = None
+
+    def _token(self, tok, out):
+        if tok == '<|message_model|>':
+            self.mode, self.header = 'header', ''
+        elif tok == '<|content_thinking|>':
+            self.mode = 'reasoning'
+        elif tok == '<|content_invoke_tool_json|>':
+            self.mode, self.tool = 'tool', (self.header.strip(), [])
+        elif tok.startswith('<|content_') and tok != '<|content_model_end_sampling|>':
+            self.mode = 'content'
+        elif tok in ('<|end_message|>', '<|content_model_end_sampling|>'):
+            if self.mode == 'tool' and self.tool is not None:
+                self._close_tool(out)
+            self.mode = 'between'
+        else:
+            self._text(tok, out)
+
+    def feed(self, text, final=False):
+        self.buffer += text
+        out = []
+        while self.buffer:
+            m = self.TOKEN.search(self.buffer)
+            if m:
+                self._text(self.buffer[:m.start()], out)
+                self._token(m.group(0), out)
+                self.buffer = self.buffer[m.end():]
+                continue
+            cut = len(self.buffer)
+            if not final:
+                i = self.buffer.rfind('<')
+                if i >= 0 and len(self.buffer) - i < 48 and re.fullmatch(r'<(\|[A-Za-z0-9_]*\|?)?', self.buffer[i:]):
+                    cut = i
+            self._text(self.buffer[:cut], out)
+            self.buffer = self.buffer[cut:]
+            break
+        if final and self.mode == 'tool' and self.tool is not None:
+            self._close_tool(out)
+        return out
 
 
 class LiveTimings:
@@ -908,7 +1183,7 @@ class Engine:
         torch = self.torch
         self.config.infer_params.vision_pinned = mode == 'ram'
         pp = self.config.vision_pp
-        if self.args.vision_max_pixels:
+        if self.args.vision_max_pixels and hasattr(pp, 'min_pixels') and hasattr(pp, 'max_pixels'):
             pp.max_pixels = max(pp.min_pixels, min(pp.max_pixels, self.args.vision_max_pixels))
         before = torch.cuda.memory_allocated()
         vision = Model.from_config(self.config, component='vision')
@@ -916,7 +1191,9 @@ class Engine:
         used = (torch.cuda.memory_allocated() - before) / 2 ** 30
         self.vision = vision
         where = '系統 RAM（算圖時串流上顯卡）' if mode == 'ram' else '顯卡'
-        log(f'[EXL3] 視覺：已載入，權重放{where}，常駐顯存 {used:.2f} GiB；單張圖最多 {pp.max_pixels:,} 像素')
+        _mx = getattr(pp, 'max_pixels', None)
+        log(f'[EXL3] 視覺：已載入，權重放{where}，常駐顯存 {used:.2f} GiB；單張圖最多 '
+            + (f'{_mx:,} 像素' if _mx else f'{getattr(pp, "max_image_tokens", 0):,} tok'))
 
     def image_embedding(self, url):
         raw, img = decode_image(url)
@@ -976,11 +1253,16 @@ class Engine:
                     disk_cache_size=int((self.args.disk_cache_size or 50) * 1024**3),
                     recurrent_cache_size=int(max(0.0, self.args.recurrent_cache_size) * 1024 ** 3),
                     dynamic_draft_tokens=self.args.dynamic_draft, draft_confidence=self.args.draft_confidence,
-                    ngram_match_min=self.args.ngram_match_min, hybrid_draft_tokens=self.args.hybrid_draft_tokens)
+                    ngram_match_min=self.args.ngram_match_min, hybrid_draft_tokens=self.args.hybrid_draft_tokens,
+                    record_draft_stats=(os.environ.get('EXL3_DRAFT_STATS') == '1'))
+                if draft_model is not None and draft_model.caps.get('dflash_draft'):
+                    v = draft_model.draft_verifier_params
+                    self.draft_tap = v.get('df2_hc_tap', 'native')
+                    log(f"[EXL3] {type(draft_model).__name__} | tap={self.draft_tap} | layers={sorted(v.get('export_state_layers', []), key=str)}")
                 log(f"[EXL3] 加速：多列快路徑 {'開' if os.environ.get('EXL3_GEMV_WMMA') != '0' else '關'}"
-                    f"（上限 {os.environ.get('EXL3_GEMV_MAX_M')} 列，TN {os.environ.get('EXL3_GEMV_WMMA_TN', '1')}）"
-                    f"｜#490 草稿查表放 RAM {'開' if os.environ.get('EXL3_DFLASH2_HOST_CB') == '1' else '關'}"
-                    f"｜#517 分段搬運 {'開' if os.environ.get('EXL3_QC_STAGING_SLICED') == '1' else '關'}"
+                    f"（上限 {os.environ['EXL3_GEMV_MAX_M']} 列）"
+                    f"｜DF2 草稿查表放 RAM {'開' if os.environ.get('EXL3_DFLASH2_HOST_CB', '1') != '0' else '關'}"
+                    f"｜KV staging {os.environ.get('EXL3_QC_STAGING', '1')}"
                     f"｜前文快取 RAM {self.args.cpu_cache_size or 0:g} GB"
                     + (f"／SSD {self.args.disk_cache_dir}（上限 {self.args.disk_cache_size or 50:g} GB）" if self.args.cpu_cache_size and self.args.disk_cache_dir else '')
                     + (f"｜重複內容長草稿 {self.args.hybrid_draft_tokens}" if self.args.hybrid_draft_tokens else '')
@@ -998,6 +1280,11 @@ class Engine:
             if source:
                 self.hf_template = HFTemplate(source, self.tokenizer.bos_token, self.tokenizer.eos_token)
                 mode = 'jinja'
+                # Inkling 2: reasoning is a message type and thinking is driven by the effort level
+                self.inkling = '<|content_thinking|>' in source and 'Thinking effort level' in source
+                # Muse Glimmer family: recipient chain '<|start|>assistant to=self<|message|>...<|eom|>'
+                self.recipient_chain = ('to=self<|message|>' in source and '<|eom|>' in source
+                                        and '<|start|>assistant' in source)
             elif mode == 'jinja':
                 raise ValueError('模型資料夾沒有 chat_template；請改選其他聊天模板')
             else:
@@ -1053,7 +1340,7 @@ class Engine:
             'modalities': {'vision': self.vision is not None, 'audio': False},
             'vision': self.args.vision if self.vision is not None else 'off',
             'build_info': 'exllamav3',
-            'draft_model': self.args.draft_model_dir, 'chat_mode': getattr(self, 'mode', self.args.chat_mode),
+            'draft_tap': getattr(self, 'draft_tap', None), 'draft_model': self.args.draft_model_dir, 'chat_mode': getattr(self, 'mode', self.args.chat_mode),
             'thinking': self.args.thinking != 'off', 'busy': bool(active),
             'request_id': request_ids[0] if len(request_ids) == 1 else None,
             'request_ids': request_ids, 'latest': self.latest}
@@ -1085,6 +1372,8 @@ class Engine:
                      ('messages', 'enable_thinking', 'add_generation_prompt', 'reasoning_effort')}
             if effort is not None:
                 extra['reasoning_effort'] = effort
+            elif not think and getattr(self, 'inkling', False):
+                extra['reasoning_effort'] = 'none'
             try:
                 text = self.hf_template.render(template_messages(body.get('messages'), image), think, extra, tools)
             except ValueError:
@@ -1138,6 +1427,22 @@ class Engine:
         return self.Job(input_ids=ids, max_new_tokens=limit, sampler=sampler,
             stop_conditions=stop + extra_stop, seed=seed, embeddings=embeddings or None), limit, implicit, \
             int(ids.shape[-1]), tools
+
+
+# 載入中的 /props 節流：llama.cpp 網頁收到 503 會無延遲重打（實測單一視窗約 300 次/秒），
+# 這裡把「載入中」壓成每 LOADING_REPORT_INTERVAL 秒回一次，其餘請求排到下一個窗口再回。
+LOADING_REPORT_INTERVAL = 5.0
+_loading_next_slot = 0.0
+_loading_slot_lock = threading.Lock()
+
+
+def loading_report_slot():
+    """這個請求排到的回覆時間點：每 5 秒一個窗口，一個窗口只回一次。"""
+    global _loading_next_slot
+    with _loading_slot_lock:
+        slot = max(time.monotonic(), _loading_next_slot)
+        _loading_next_slot = slot + LOADING_REPORT_INTERVAL
+        return slot
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1222,8 +1527,25 @@ class Handler(BaseHTTPRequestHandler):
             if not engine.ready and self.headers.get('Sec-Fetch-Mode'):
                 # 瀏覽器（llama.cpp 網頁）比照 llama-server：載入中回 503，網頁會顯示載入中並自動重試；
                 # GGUFRun 介面（Python urllib，無 Sec-Fetch-*）照舊拿 200＋status 顯示進度
-                self.send_json(503, {'error': {'code': 503, 'type': 'unavailable_error',
-                                               'message': engine.error or 'Loading model'}})
+                loading = {'error': {'code': 503, 'type': 'unavailable_error',
+                                     'message': engine.error or '載入中'}}
+                if urlsplit(self.path).query:
+                    # 帶 autoload／model 參數＝llama.cpp 網頁的輪詢（不帶的話是自家 chat.html，維持原樣）：
+                    # 每 5 秒才回一次「載入中」，其餘請求排到自己的窗口；等待期間若載入完成就直接回 200
+                    slot = loading_report_slot()
+                    while not engine.ready:
+                        remain = slot - time.monotonic()
+                        if remain <= 0 or self.disconnected():
+                            break
+                        time.sleep(min(remain, 0.2))
+                    if engine.ready:
+                        self.send_json(200, engine.props())
+                    elif self.disconnected():
+                        return
+                    else:
+                        self.send_json(503, loading)
+                else:
+                    self.send_json(503, loading)
             else:
                 self.send_json(200, engine.props())
         elif path in ('/v1/models', '/models'):
@@ -1329,8 +1651,23 @@ class Handler(BaseHTTPRequestHandler):
                 self.close_connection = True
                 streaming = True
                 event({'role': 'assistant'}, metrics={'response_capacity': capacity})
-            parsed, output, terminal = ReasoningParser(implicit), {'content': '', 'reasoning_content': ''}, None
-            calls_parser, calls = (ToolCallParser(tools) if tools else None), []
+            inkling = getattr(engine, 'inkling', False)
+            chain = (not inkling) and getattr(engine, 'recipient_chain', False)     # Muse Glimmer recipient chain
+            if inkling:
+                parsed = InklingParser()
+            elif chain:
+                schemas = {}
+                for t in (tools or ()):
+                    fn = t.get('function') if isinstance(t.get('function'), dict) else {}
+                    params = fn.get('parameters') if isinstance(fn.get('parameters'), dict) else {}
+                    props = params.get('properties') if isinstance(params.get('properties'), dict) else {}
+                    if isinstance(fn.get('name'), str) and fn['name']:
+                        schemas[fn['name']] = props
+                parsed = RecipientParser(schemas if tools else None)
+            else:
+                parsed = ReasoningParser(implicit)
+            output, terminal = {'content': '', 'reasoning_content': ''}, None
+            calls_parser, calls = (ToolCallParser(tools) if tools and not inkling and not chain else None), []
             def emit(pieces, final=False):
                 for key, chunk in pieces:
                     if key == 'content' and calls_parser:
@@ -1402,6 +1739,16 @@ class Handler(BaseHTTPRequestHandler):
                 'rejected_draft_tokens': terminal.get('rejected_draft_tokens'), 'cancelled': state.cancelled.is_set()}
             engine.latest = {'request_id': rid, 'usage': usage, **metrics}
             timings = live.timings(terminal or None)
+            if os.environ.get('EXL3_DRAFT_STATS') == '1':
+                try:
+                    ds = getattr(live.job, 'draft_stats', None) or []
+                    hist = {}
+                    for _pos, _win, _acc in ds:
+                        h = hist.setdefault(_win, {})
+                        h[_acc] = h.get(_acc, 0) + 1
+                    log('[EXL3][DRAFTSTATS] rounds=%d ' % len(ds) + json.dumps({str(w): {str(k): h[k] for k in sorted(h)} for w, h in sorted(hist.items())}))
+                except Exception as _e:
+                    log('[EXL3][DRAFTSTATS] err ' + repr(_e))
             if streaming:
                 event({}, reason, usage=usage, metrics=metrics, timings=timings)
                 self.wfile.write(b'data: [DONE]\n\n')
@@ -1453,16 +1800,12 @@ def main():
                         help='依實測速度自動調草稿數（0～-ndt，0＝暫停草稿；依同時生成路數分開量）；預設關')
     parser.add_argument('--auto-draft-accept', action='store_true',
                         help='依最近各位置的草稿猜中率與列數級距耗時，每輪自動調草稿數（0～-ndt）；換內容幾輪內跟上；預設關')
-    parser.add_argument('--gemv-wmma', choices=['0', '1'], default=None,
-                        help='多列快路徑（8～64 列 WMMA GEMV）；預設 1＝開')
-    parser.add_argument('--gemv-max-m', choices=['32', '64'], default=None,
-                        help='多列快路徑一次最多幾列；預設 64')
-    parser.add_argument('--gemv-wmma-tn', choices=['1', '2', '4'], default=None,
-                        help='多列快路徑每個 GPU 工作組一次算幾塊輸出（輸入共用）；1＝原做法（預設），2／4 只用於 1～4 bit 權重')
-    parser.add_argument('--dflash2-host-cb', action='store_true',
-                        help='實驗性（#490）：DFlash2 草稿的選字查表留在系統 RAM，省約 240 MB 顯存')
-    parser.add_argument('--qc-staging-sliced', action='store_true',
-                        help='實驗性（#517）：量化 KV 在注意力計算時分固定大小的段搬運')
+    parser.add_argument('--gemv-wmma', choices=['0', '1'], default=None, help='RDNA4 WMMA GEMV，預設開')
+    parser.add_argument('--gemv-max-m', choices=['8', '16', '32', '64'], default=None, help='WMMA 列數上限 32；64 自動對應 32')
+    parser.add_argument('--gemv-wmma-tn', choices=['1', '2', '4'], default=None, help=argparse.SUPPRESS)
+    parser.add_argument('--dflash2-tap', choices=['auto', 'hc_mean', 'hc_mix'], help='DF2 GatedResidual 特徵，預設依草稿設定及主模型自動選擇')
+    parser.add_argument('--dflash2-host-cb', action='store_true', help='DFlash2 草稿選字查表放系統 RAM（預設開）')
+    parser.add_argument('--qc-staging-sliced', action='store_true', help='啟用量化 KV 預填分段暫存')
     parser.add_argument('--vision', choices=['off', 'gpu', 'ram'], default='off',
                         help='視覺塔：off 不載入；gpu 權重放顯卡；ram 權重放系統 RAM，算圖時串流上顯卡')
     parser.add_argument('--vision-max-pixels', type=int, default=2097152,

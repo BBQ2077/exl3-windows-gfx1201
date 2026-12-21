@@ -2,6 +2,7 @@
 
 #include "../ptx.cuh"
 #include "exl3_dq.cuh"
+#include "exl3_devctx.cuh"
 // EXL3_GEMM_BASE_THREADS, SMEM_MAX and exl3_gemm_smem_bytes(), the shared definition of this kernel's
 // shared memory footprint
 #include "exl3_kernel_map.cuh"
@@ -11,10 +12,12 @@
 // faster at bsz 1 on RTX 3090 together with the codebook.cuh IMUL change (see benchmarks/exl3_m1_bench).
 // Max observed error vs fp32 accumulation is ~1% of output RMS at k=4096, well below quantization noise.
 // Only enabled for sm_86 for now; unvalidated on other archs where fp32-acc HMMA is also half rate.
+#ifndef EXL3_GEMM_H_ACC
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860)
     #define EXL3_GEMM_H_ACC 1
 #else
     #define EXL3_GEMM_H_ACC 0
+#endif
 #endif
 
 // TILESIZE_M == 16 is the dense / decode shape: one m16 row fragment, A fragments double-buffered
@@ -34,7 +37,12 @@ void exl3_gemm_kernel_inner
     const int size_n,
     int* __restrict__ locks,
     const half* post_scale,
-    int size_n_stride = 0     // full width of B and C when computing a column slice (0: = size_n)
+    int size_n_stride = 0,    // full width of B and C when computing a column slice (0: = size_n)
+    // Calls of up to EXL3_SLOT_ROWS rows, TILESIZE_M 16: slots of EXL3_SLOT_ROWS x TILESIZE_N floats for the
+    // partial sums of blocks sharing a column (null: they hand a running sum from one to the next), and the
+    // slot of this grid's first block
+    float* slots = nullptr,
+    int slot_base = 0
 )
 {
     const int TILEBLOCKS_M = TILESIZE_M / 16;
@@ -286,6 +294,9 @@ void exl3_gemm_kernel_inner
         cp_async_fence();
     };
 
+    // Compact packed lane-constant trellis extraction metadata (1-2 regs, invariant across K and N tiles)
+    const DqLaneMeta<bits, half_k> dq_meta(lane_id);
+
     // Load fragments
     // Ref. for fragment layout:
     // https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#matrix-fragments-for-mma-m16n8k16-with-floating-point-type
@@ -295,8 +306,8 @@ void exl3_gemm_kernel_inner
 
         // A fragments (XOR-swizzled shared memory layout)
         {
-            int r = (lane_id % 8) + 8 * ((lane_id / 8) % 2);
-            int base_c = lane_id / 16 + sub_k * 2;
+            int r = (lane_id & 7) + (((lane_id >> 3) & 1) << 3);
+            int base_c = (lane_id >> 4) + (sub_k << 1);
             #pragma unroll
             for (int m = 0; m < TILEBLOCKS_M; ++m)
             {
@@ -313,7 +324,7 @@ void exl3_gemm_kernel_inner
             int sub_n2 = warp_id * FRAGS_N_PER_WARP / 2 + n2 / 2;
             const uint32_t* shb = (const uint32_t*) (sh1_b_ptr + (sub_k * TILEBLOCKS_N + sub_n2) * TILE_U16);
 
-            dq_dispatch<bits, cb, half_k>(shb, lane_id << 3, frag_b[buf][n2], frag_b[buf][n2 + 1]);
+            dq_dispatch_pre<bits, cb, half_k>(shb, dq_meta, frag_b[buf][n2], frag_b[buf][n2 + 1]);
         }
 
         __syncthreads();
@@ -370,14 +381,14 @@ void exl3_gemm_kernel_inner
                 }
                 else
                 {
-                    float* sh_red = sh_c + (FRAGS_N_PER_WARP * 4 * TILEBLOCKS_M) * t;
+                    float4* sh_red = reinterpret_cast<float4*>(sh_c) + (FRAGS_N_PER_WARP * TILEBLOCKS_M * 32) * warp_id + lane_id;
                     #pragma unroll
                     for (int m = 0; m < TILEBLOCKS_M; ++m)
                         #pragma unroll
                         for (int n = 0; n < FRAGS_N_PER_WARP; ++n)
                         {
-                            #pragma unroll
-                            for (int j = 0; j < 4; ++j) *sh_red++ = frag_c[m][n][j];
+                            *sh_red = make_float4(frag_c[m][n][0], frag_c[m][n][1], frag_c[m][n][2], frag_c[m][n][3]);
+                            sh_red += 32;
                         }
                 }
             }
@@ -400,14 +411,18 @@ void exl3_gemm_kernel_inner
                 }
                 else
                 {
-                    float* sh_red = sh_c + (FRAGS_N_PER_WARP * 4 * TILEBLOCKS_M) * t;
+                    const float4* sh_red = reinterpret_cast<const float4*>(sh_c) + (FRAGS_N_PER_WARP * TILEBLOCKS_M * 32) * warp_id + lane_id;
                     #pragma unroll
                     for (int m = 0; m < TILEBLOCKS_M; ++m)
                         #pragma unroll
                         for (int n = 0; n < FRAGS_N_PER_WARP; ++n)
                         {
-                            #pragma unroll
-                            for (int j = 0; j < 4; ++j) frag_c[m][n][j] += *sh_red++;
+                            float4 v = *sh_red;
+                            sh_red += 32;
+                            frag_c[m][n][0] += v.x;
+                            frag_c[m][n][1] += v.y;
+                            frag_c[m][n][2] += v.z;
+                            frag_c[m][n][3] += v.w;
                         }
                 }
             }
@@ -622,6 +637,59 @@ void exl3_gemm_kernel_inner
             {
                 half* had_out = gl_c_ptr_16 + row * size_n_stride + col * 128;
                 had_fh_r_128_inner<false, true>(had_in, had_out, post_scale_c, 0.088388347648f);
+            }
+        }
+    };
+
+    // A block's partial sum of a column, to and from its slot (up to EXL3_SLOT_ROWS = 16 rows)
+    auto write_slot = [&] (int slot)
+    {
+        const int r0 = lane_id / 4;
+        const int r1 = r0 + 8;
+        float* base = slots + (size_t) slot * (EXL3_SLOT_ROWS * TILESIZE_N)
+                      + warp_id * FRAGS_N_PER_WARP * 8 + (lane_id % 4) * 2;
+        if (r0 < size_m)
+        {
+            float* dst0 = base + r0 * TILESIZE_N;
+            #pragma unroll
+            for (int n = 0; n < FRAGS_N_PER_WARP; ++n)
+                *(float2*) (dst0 + n * 8) = make_float2(frag_c[0][n][0], frag_c[0][n][1]);
+        }
+        if (r1 < size_m)
+        {
+            float* dst1 = base + r1 * TILESIZE_N;
+            #pragma unroll
+            for (int n = 0; n < FRAGS_N_PER_WARP; ++n)
+                *(float2*) (dst1 + n * 8) = make_float2(frag_c[0][n][2], frag_c[0][n][3]);
+        }
+    };
+
+    auto read_slot = [&] (int slot)
+    {
+        const int r0 = lane_id / 4;
+        const int r1 = r0 + 8;
+        const float* base = slots + (size_t) slot * (EXL3_SLOT_ROWS * TILESIZE_N)
+                            + warp_id * FRAGS_N_PER_WARP * 8 + (lane_id % 4) * 2;
+        if (r0 < size_m)
+        {
+            const float* src0 = base + r0 * TILESIZE_N;
+            #pragma unroll
+            for (int n = 0; n < FRAGS_N_PER_WARP; ++n)
+            {
+                float2 v = *(const float2*) (src0 + n * 8);
+                frag_c[0][n][0] += v.x;
+                frag_c[0][n][1] += v.y;
+            }
+        }
+        if (r1 < size_m)
+        {
+            const float* src1 = base + r1 * TILESIZE_N;
+            #pragma unroll
+            for (int n = 0; n < FRAGS_N_PER_WARP; ++n)
+            {
+                float2 v = *(const float2*) (src1 + n * 8);
+                frag_c[0][n][2] += v.x;
+                frag_c[0][n][3] += v.y;
             }
         }
     };
@@ -844,13 +912,43 @@ void exl3_gemm_kernel_inner
         int lock_d = slice2_k - slice2_k0 + 1;
         int* lock = &locks[slice_m * blocks_n + slice2_n];
 
-        barrier_acquire(lock, lock_i);
-
         bool first = lock_i == 0;
         bool last = lock_i + lock_d == tiles_k;
 
+        // With slots, the blocks of a column do not wait on one another: each stores its partial sum and
+        // counts its k-tiles in, in any order, and the block holding the head of the column, once the
+        // others are in, adds their slots in block order and completes the column as below
+        if constexpr (TILEBLOCKS_M == 1)
+        {
+            if (slots && !last)
+            {
+                if (!sub_k) write_slot(slot_base + blockIdx.x);
+                barrier_release(lock, lock_d, false);
+                clear_frag_c();
+                return;
+            }
+        }
+
+        barrier_acquire(lock, lock_i);
+
+        if constexpr (TILEBLOCKS_M == 1)
+        {
+            if (slots && !first && !sub_k)
+            {
+                // The blocks after this one whose slices reach into the column, empty slices skipped
+                const int total = tiles_k * tiles_n;
+                const int col_end = slice2_n * tiles_k + tiles_k - 1;
+                for (int b = blockIdx.x + 1; b < num_slices; ++b)
+                {
+                    const int beg = total * b / num_slices;
+                    if (beg > col_end) break;
+                    if (total * (b + 1) / num_slices > beg) read_slot(slot_base + b);
+                }
+            }
+        }
+
         // Second and subsequent threadblocks in column read back the intermediate sum from global memory
-        if (!sub_k && !first)
+        if (!sub_k && !first && !slots)
         {
             read_sum_gl();
         }

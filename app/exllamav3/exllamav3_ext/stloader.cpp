@@ -12,6 +12,9 @@
 #include "stloader_cu.cuh"
 #include <cerrno>
 #include <cstring>
+#ifdef _WIN32
+#include <filesystem>
+#endif
 
 // A run is one contiguous file read covering one or more jobs. Small gaps between jobs (tensors
 // in the same region that load elsewhere, e.g. to a different device) are read through and
@@ -540,6 +543,10 @@ void stloader_read
 std::vector<uintptr_t> stloader_open_file(const char* filename)
 {
     std::vector<uintptr_t> handles;
+    #ifdef _WIN32
+        // pybind11 supplies a UTF-8 filename, independent of the Windows ANSI codepage.
+        const auto native_path = std::filesystem::u8path(filename);
+    #endif
     #ifdef __linux__
         const int streams = 1;
     #else
@@ -552,10 +559,15 @@ std::vector<uintptr_t> stloader_open_file(const char* filename)
             handles.push_back(handles[0]);
             continue;
         }
-        FILE* file = fopen(filename, "rb");
+        #ifdef _WIN32
+            FILE* file = _wfopen(native_path.c_str(), L"rb");
+        #else
+            FILE* file = fopen(filename, "rb");
+        #endif
         if (!file)
         {
             int errnum = errno;
+            for (auto h : handles) fclose(reinterpret_cast<FILE*>(h));
             TORCH_CHECK(
                 false, " ## Error opening file '", filename, "': ",
                 std::strerror(errnum), " (errno=", errnum, ")"

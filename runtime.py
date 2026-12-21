@@ -30,8 +30,15 @@ for key, rel in {
     os.environ[key] = str(path)
 os.environ['PYTHONUTF8'] = '1'
 os.environ['PYTHONNOUSERSITE'] = '1'
-os.environ['EXL3_GRAPHS'] = '0'
+os.environ.setdefault('ROCPROFILER_REGISTER_ENABLED', '0')
+os.environ.setdefault('EXL3_GRAPHS', '1')
+os.environ.setdefault('EXL3_DEC_Q4W', '1')
+os.environ.setdefault('EXL3_GEMV_WMMA', '1')
+os.environ.setdefault('EXL3_GEMV_MAX_M', '32')
 os.environ['PYTORCH_ROCM_ARCH'] = 'gfx1201'
+# WDDM demotes late allocations to host memory once the caching allocator's
+# fragmented segments push past the VRAM budget; growable segments avoid it.
+os.environ.setdefault('PYTORCH_ALLOC_CONF', 'expandable_segments:True')
 os.environ['TRITON_BACKENDS_IN_TREE'] = '1'
 os.environ['TRITON_LIBHIP_PATH'] = str(SITE / '_rocm_sdk_core/bin/amdhip64_7.dll')
 os.environ['ROCM_HOME'] = str(SITE / '_rocm_sdk_core')

@@ -6,31 +6,67 @@ from .module import Module
 from .rmsnorm import RMSNorm
 from ..model.config import Config
 from ..ext import exllamav3_ext as ext
-from ..util.backend import HC_FOLD
+from ..util.backend import HC_FOLD, HC_FOLD_MAX_R, ROCM
 from ..util.tensor import g_tensor_cache
+from ..util.device_copy import to_device
+from .attention_fn.smem import NoFittingConfig
 import os
 import math
+import warnings
 
 # Prefill-sized GatedResidual mixes run the tiled deterministic kernel (rank-consistent under
 # TP, see hc_mix_tiled.cu); 0 falls back to the cuBLAS GEMM path
 _gr_mix_tiled_enable = os.environ.get("EXL3_GR_MIX_TILED", "1") != "0"
 
+# Non-TP prefill-sized GatedResidual mixes run the fp16 Tensor-Core Triton fast path
+# (gated_residual_triton.py) and fold the previous site's apply_ into the next mix;
+# 0 forces the deterministic int8 gr_mix_tiled path even on single GPU
+_gr_mix_fast_enable = os.environ.get("EXL3_GR_MIX_FAST", "1") != "0"
+
+# Row slab size for bounding GatedResidual tiled/cuBLAS prefill scratch on long chunks; 0 disables
+_gr_sub_chunk = int(os.environ.get("EXL3_PREFILL_SUB_CHUNK", "4096"))
+
 # Decode row counts: launch-count folds for the mHC sites (hc_mix_fused, hc_fuse.cuh). apply_ defers its
 # residual update into the next site's mix, and the RMSNorm a block runs after a mix executes inside its
 # finalize. Bit-identical to the unfused launches; EXL3_HC_FOLD selects (per-backend default in util/backend.py)
 _hc_fold = HC_FOLD
-_HC_FOLD_MAX_R = 32
+_HC_FOLD_MAX_R = HC_FOLD_MAX_R
+
+
+_hc_mismatch_warned = False
+
+
+def _warn_hc_pending_mismatch(pend, streams: torch.Tensor):
+    global _hc_mismatch_warned
+    if (
+        not _hc_mismatch_warned
+        and pend[0].device == streams.device
+        and pend[0].shape == streams.shape
+        and pend[0].data_ptr() != streams.data_ptr()
+    ):
+        _hc_mismatch_warned = True
+        warnings.warn(
+            "Deferred hyperconnection residual update (params['hc_pending']) did not match the "
+            "incoming stream tensor's storage and was flushed into the replaced buffer; its "
+            "sublayer contribution will be lost on the new tensor. Call hc_flush(params) before "
+            "replacing or inspecting streams outside a Module.forward override.",
+            RuntimeWarning,
+            stacklevel = 3,
+        )
 
 
 def hc_flush(params: dict):
-    """Run a deferred HyperConnection.apply_ (held in params["hc_pending"]) before anything other than the
-    next site's mix reads its streams"""
+    """Run a deferred HyperConnection/GatedResidual apply_ (held in params["hc_pending"]) before
+    anything other than the next site's mix reads its streams"""
     p = params.pop("hc_pending", None)
     if p is not None:
         x, y, post, comb = p
         b, s, H, D = x.shape
         R = b * s
-        ext.hc_apply(x.view(R, H, D), y.view(R, D), post.view(R, H), comb.view(R, H, H), None, None)
+        ext.hc_apply(
+            x.view(R, H, D), y.view(R, D), post.view(R, H),
+            comb.view(R, H, H) if comb is not None else None, None, None
+        )
 
 # mHC (manifold-constrained hyper-connections, DeepSeek-V4): the residual is carried as
 # hc_mult parallel fp32 streams shaped (bsz, seq, hc_mult, hidden). ExpandStreams broadcasts
@@ -87,9 +123,33 @@ class HyperConnection(Module):
         sinkhorn_iters: int,
         hc_eps: float,
         rms_norm_eps: float,
+        carry_pre: bool = False,
+        comb: bool = True,
+        post_scale: float = 2.0,
+        post_eps: float = 0.0,
+        key_fn_suffix: str = "_fn",
+        key_base_suffix: str = "_base",
+        key_scale_suffix: str | None = "_scale",
+        transpose_comb: bool = True,
+        pre_scale: float = 1.0,
     ):
         super().__init__(config = config, key = key, qmap = None)
         self.hc_mult = hc_mult
+        # comb False (Hy4 identity hyper-connections): no stream mixing matrix, the site only adds its
+        # output to every stream (x <- x + post (x) y) and {key}_fn holds the 2H pre/post rows.
+        # post = post_scale * sigmoid(.) + post_eps
+        self.comb = comb
+        self.post_scale = post_scale
+        self.post_eps = post_eps
+        self.key_fn_suffix = key_fn_suffix
+        self.key_base_suffix = key_base_suffix
+        self.key_scale_suffix = key_scale_suffix
+        self.transpose_comb = transpose_comb
+        self.pre_scale = pre_scale
+        assert comb or not carry_pre
+        # V4.1: a site collapses its streams with the PREVIOUS site's pre weights (the first site
+        # takes stream 0) and publishes its own through params["hc_pre"] for the next one
+        self.carry_pre = carry_pre
         self.hidden_size = hidden_size
         self.sinkhorn_iters = sinkhorn_iters
         self.hc_eps = hc_eps
@@ -101,32 +161,42 @@ class HyperConnection(Module):
         self.fn_h = None
         self.base = None
         self.scale = None
+        self.ws_cache = None
 
     @override
     def load(self, device: torch.device, **kwargs):
         super().load(device, **kwargs)
         stc = self.config.stc
-        self.fn = stc.get_tensor(f"{self.key}_fn", device, no_defer = True, arena = False).float().contiguous()
-        self.base = stc.get_tensor(f"{self.key}_base", device, no_defer = True, arena = False).float().contiguous()
-        self.scale = stc.get_tensor(f"{self.key}_scale", device, no_defer = True, arena = False).float().contiguous()
+        self.fn = stc.get_tensor(f"{self.key}{self.key_fn_suffix}", device, no_defer = True, arena = False).float().contiguous()
+        self.base = stc.get_tensor(f"{self.key}{self.key_base_suffix}", device, no_defer = True, arena = False).float().contiguous()
+        if self.key_scale_suffix is not None:
+            self.scale = stc.get_tensor(f"{self.key}{self.key_scale_suffix}", device, no_defer = True, arena = False).float().contiguous()
+        else:
+            self.scale = torch.ones((3 if self.comb else 2,), dtype = torch.float, device = device)
 
     @override
     def unload(self):
         super().unload()
         self.fn = self.fn_h = self.base = self.scale = None
+        self.ws_cache = None
 
     @override
     def get_tensors(self):
-        return {
-            f"{self.key}_fn": self.fn.contiguous(),
-            f"{self.key}_base": self.base.contiguous(),
-            f"{self.key}_scale": self.scale.contiguous(),
+        t = {
+            f"{self.key}{self.key_fn_suffix}": self.fn.contiguous(),
+            f"{self.key}{self.key_base_suffix}": self.base.contiguous(),
         }
+        if self.key_scale_suffix is not None:
+            t[f"{self.key}{self.key_scale_suffix}"] = self.scale.contiguous()
+        return t
 
     @override
     def weights_numel(self):
         h = self.hc_mult
-        return (2 * h + h * h) * (h * self.hidden_size + 1) + 3
+        n_scale = (2 if not self.comb else 3) if self.key_scale_suffix is not None else 0
+        if not self.comb:
+            return 2 * h * (h * self.hidden_size + 1) + n_scale
+        return (2 * h + h * h) * (h * self.hidden_size + 1) + n_scale
 
     @override
     def optimizer_targets(self):
@@ -135,6 +205,46 @@ class HyperConnection(Module):
     @override
     def forward(self, x: torch.Tensor, params: dict, out_dtype: torch.dtype | None = None):
         raise RuntimeError("HyperConnection is not a standalone module; use mix()")
+
+    def _mix_identity(self, streams: torch.Tensor):
+        """Comb-less mix: (post (b, s, H), None, collapsed (b, s, D) fp32)"""
+        hc = self.hc_mult
+        b, s, H, D = streams.shape
+        if hc in (2, 4) and streams.dtype == torch.float and D % 4 == 0 and streams.is_contiguous() \
+                and self.post_scale == 2.0 and self.pre_scale == 1.0:
+            # Fused pair of launches, as the comb form in _mix_unfused (same workspace policy)
+            R = b * s
+            dev = streams.device
+            # Decode row counts reuse the views of the shared static workspaces from the last call
+            ws_key = (R, D) if R <= g_tensor_cache.SCRATCH_STATIC_ROWS else None
+            if ws_key is not None and self.ws_cache is not None and self.ws_cache[0] == ws_key:
+                partials, post, collapsed = self.ws_cache[1]
+            else:
+                chunks = ext.hc_mix_num_chunks(R, H * D)
+                def ws(numel, dtype, tag):
+                    return g_tensor_cache.get_scratch(dev, numel, dtype, tag, R)
+                partials = ws(R * chunks * (2 * H + 1), torch.float, "hc_mix_partials").view(R, chunks, 2 * H + 1)
+                post = ws(R * H, torch.float, "hc_post").view(R, H)
+                collapsed = ws(R * D, torch.float, "hc_coll").view(R, D)
+                self.ws_cache = (ws_key, (partials, post, collapsed)) if ws_key is not None else None
+            if R <= 32:
+                if self.fn_h is None:
+                    self.fn_h = self.fn.half()
+                fn = self.fn_h
+            else:
+                fn = self.fn
+            ext.hc_mix_nocomb(streams.view(R, H, D), fn, self.base, self.scale, self.rms_eps, self.hc_eps,
+                              self.post_eps, partials, post, collapsed)
+            return post.view(b, s, H), None, collapsed.view(b, s, D)
+        flat = streams.flatten(2)
+        inv = torch.rsqrt(flat.square().mean(dim = -1, keepdim = True) + self.rms_eps)
+        mix = F.linear(flat, self.fn) * inv
+        pre = torch.sigmoid(mix[..., :hc] * self.scale[0] + self.base[:hc]) + self.hc_eps
+        post = self.post_scale * torch.sigmoid(mix[..., hc:] * self.scale[1] + self.base[hc:]) + self.post_eps
+        collapsed = torch.matmul(pre.unsqueeze(-2), streams).squeeze(-2)
+        if self.pre_scale != 1.0:
+            collapsed = collapsed * self.pre_scale
+        return post, None, collapsed
 
     def mix(self, streams: torch.Tensor, params: dict):
         """streams (b, s, H, D) fp32 -> (post (b,s,H), comb (b,s,H,H), collapsed (b,s,D)).
@@ -155,12 +265,17 @@ class HyperConnection(Module):
         consumed here; any other pending apply is flushed first"""
         hc = self.hc_mult
         b, s, H, D = streams.shape
+        if not self.comb:
+            hc_flush(params)
+            post, comb, y = self._mix_identity(streams)
+            return post, comb, y, False
         pend = params.get("hc_pending")
         if pend is not None and pend[0] is not streams:
+            _warn_hc_pending_mismatch(pend, streams)
             hc_flush(params)
             pend = None
-        if _hc_fold and hc == 4 and b * s <= _HC_FOLD_MAX_R and streams.dtype == torch.float and D % 4 == 0 \
-                and streams.is_contiguous():
+        if _hc_fold and hc in (2, 4) and b * s <= _HC_FOLD_MAX_R and streams.dtype == torch.float and D % 4 == 0 \
+                and streams.is_contiguous() and not self.carry_pre and self.pre_scale == 1.0:
             fold_norm = norm is not None and self._fold_norm_ok(norm, D)
             if pend is not None or fold_norm:
                 params.pop("hc_pending", None)
@@ -183,6 +298,7 @@ class HyperConnection(Module):
                     norm.rms_norm_eps if fold_norm else 0.0,
                     norm.constant_bias if fold_norm else 0.0,
                     norm.constant_scale if fold_norm else 1.0,
+                    transpose_comb = self.transpose_comb,
                 )
                 if fold_norm:
                     if norm.key in params.get("export_state_norm_keys", ()):
@@ -195,12 +311,16 @@ class HyperConnection(Module):
         if pend is not None:
             hc_flush(params)
         post, comb, y = self._mix_unfused(streams, params)
+        if self.carry_pre and "quant_preserve" in params:
+            # Conversion: the next module's passes start from what this one published
+            params["quant_preserve"]["hc_pre"] = params["hc_pre"]
         return post, comb, y, False
 
     def _mix_unfused(self, streams: torch.Tensor, params: dict):
         hc = self.hc_mult
         b, s, H, D = streams.shape
-        if hc == 4 and streams.dtype == torch.float and D % 4 == 0 and streams.is_contiguous():
+        if hc in (2, 4) and streams.dtype == torch.float and D % 4 == 0 and streams.is_contiguous() \
+                and self.pre_scale == 1.0:
             R = b * s
             st = streams.view(R, H, D)
             chunks = ext.hc_mix_num_chunks(R, H * D)
@@ -214,7 +334,9 @@ class HyperConnection(Module):
             partials = ws(R * chunks * M1, torch.float, "hc_mix_partials").view(R, chunks, M1)
             post = ws(R * H, torch.float, "hc_post").view(R, H)
             comb = ws(R * H * H, torch.float, "hc_comb").view(R, H, H)
-            collapsed = ws(R * D, torch.half, "hc_coll").view(R, D)
+            # The collapse stays fp32 on the carry path: the residual streams can carry values past the
+            # fp16 range at a few positions (massive activations), and the block normalizes from here
+            collapsed = ws(R * D, torch.float if self.carry_pre else torch.half, "hc_coll").view(R, D)
             # Small R (decode): fn in fp16 -- the (M, H * D) matrix is the partials kernel's
             # dominant traffic and the kernel dots it in fp32 either way
             if R <= 32:
@@ -223,8 +345,23 @@ class HyperConnection(Module):
                 fn = self.fn_h
             else:
                 fn = self.fn
+            if self.carry_pre:
+                # The kernel collapses with the previous site's pre weights (stream 0 at the first site)
+                # and hands this site's own on. Conversion keeps what it publishes per row, so it gets a
+                # fresh tensor rather than the per-site static
+                prev = params.get("hc_pre")
+                pre_in = to_device(prev, dev).reshape(R, H).contiguous() if prev is not None else None
+                if "capture" in params or "quant_preserve" in params:
+                    pre_out = torch.empty((R, H), dtype = torch.float, device = dev)
+                else:
+                    pre_out = g_tensor_cache.get_scratch(dev, R * H, torch.float, f"hc_pre:{self.key}", R).view(R, H)
+                ext.hc_mix_carry(st, fn, self.base, self.scale, self.rms_eps, self.hc_eps,
+                                 self.sinkhorn_iters, partials, post, comb, collapsed, pre_in, pre_out)
+                params["hc_pre"] = pre_out.view(b, s, H)
+                return post.view(b, s, H), comb.view(b, s, H, H), collapsed.view(b, s, D)
             ext.hc_mix(st, fn, self.base, self.scale, self.rms_eps, self.hc_eps,
-                       self.sinkhorn_iters, partials, post, comb, collapsed)
+                       self.sinkhorn_iters, partials, post, comb, collapsed,
+                       transpose_comb = self.transpose_comb)
             return post.view(b, s, H), comb.view(b, s, H, H), collapsed.view(b, s, D)
         flat = self.norm.forward(streams.flatten(2), params)
         mix = F.linear(flat, self.fn)
@@ -235,13 +372,31 @@ class HyperConnection(Module):
         pre = torch.sigmoid(pre_w * pre_s + pre_b) + self.hc_eps
         post = 2.0 * torch.sigmoid(post_w * post_s + post_b)
         comb = comb_w.view(*comb_w.shape[:-1], hc, hc) * comb_s + comb_b.view(hc, hc)
-        comb = torch.softmax(comb, dim = -1) + self.hc_eps
-        comb = comb / (comb.sum(dim = -2, keepdim = True) + self.hc_eps)
-        for _ in range(self.sinkhorn_iters - 1):
-            comb = comb / (comb.sum(dim = -1, keepdim = True) + self.hc_eps)
+        if self.hc_eps == 0.0:
+            for _ in range(self.sinkhorn_iters):
+                comb = comb - torch.logsumexp(comb, dim = -1, keepdim = True)
+                comb = comb - torch.logsumexp(comb, dim = -2, keepdim = True)
+            comb = comb.exp()
+        else:
+            comb = torch.softmax(comb, dim = -1) + self.hc_eps
             comb = comb / (comb.sum(dim = -2, keepdim = True) + self.hc_eps)
-        collapsed = (pre.unsqueeze(-1) * streams).sum(dim = 2)
+            for _ in range(self.sinkhorn_iters - 1):
+                comb = comb / (comb.sum(dim = -1, keepdim = True) + self.hc_eps)
+                comb = comb / (comb.sum(dim = -2, keepdim = True) + self.hc_eps)
+        if not self.transpose_comb:
+            comb = comb.transpose(-1, -2).contiguous()
+        collapsed = self._carry(streams, pre, params) if self.carry_pre else (pre.unsqueeze(-1) * streams).sum(dim = 2)
+        if self.pre_scale != 1.0:
+            collapsed = collapsed * self.pre_scale
         return post, comb, collapsed
+
+    def _carry(self, streams: torch.Tensor, pre: torch.Tensor, params: dict):
+        """Collapse with the previous site's pre weights (stream 0 at the first site) and publish
+        this site's for the next"""
+        prev, params["hc_pre"] = params.get("hc_pre"), pre
+        if prev is None:
+            return streams[:, :, 0]
+        return torch.matmul(to_device(prev, streams.device).unsqueeze(-2), streams).squeeze(-2)
 
     def apply_(
         self,
@@ -258,18 +413,33 @@ class HyperConnection(Module):
         b, s, H, D = x.shape
         converting = "quant_preserve" in params or "capture" in params
         hc_flush(params)
-        if not converting and H == 4 and x.dtype == torch.float and x.is_contiguous() and D % 4 == 0 \
+        if comb is None:
+            # Identity form: every stream takes post[h] * y
+            if H in (2, 4) and x.dtype == torch.float and x.is_contiguous() and D % 4 == 0 \
+                    and y.dtype in (torch.float, torch.half) and y.is_contiguous() \
+                    and post.dtype == torch.float and post.is_contiguous():
+                if converting:
+                    x = x.clone()
+                ext.hc_apply(x.view(b * s, H, D), y.view(b * s, D), post.view(b * s, H), None, None, None)
+                return x
+            return post.unsqueeze(-1) * y.float().unsqueeze(-2) + x
+        if H in (2, 4) and x.dtype == torch.float and x.is_contiguous() and D % 4 == 0 \
                 and y.dtype in (torch.float, torch.half) and y.is_contiguous() \
                 and post.dtype == torch.float and post.is_contiguous() and comb.is_contiguous():
             R = b * s
-            # ROCm, decode rows: hand the update to the next site's mix (mix_norm), which runs it inside its
-            # partials kernel. Not while states are exported or under TP, where other readers see the streams
-            if _hc_fold and R <= _HC_FOLD_MAX_R and not params.get("export_state_layers") and "backend" not in params:
-                params["hc_pending"] = (x, y, post, comb)
-                return x
+            if converting:
+                # The stored input state stays as it is: the fused update runs on a copy (one stream-sized
+                # allocation, against the three full-width fp32 temporaries of the torch expression below)
+                x = x.clone()
+            else:
+                # ROCm, decode rows: hand the update to the next site's mix (mix_norm), which runs it inside its
+                # partials kernel. Not while states are exported or under TP, where other readers see the streams
+                if _hc_fold and R <= _HC_FOLD_MAX_R and not params.get("export_state_layers") and "backend" not in params:
+                    params["hc_pending"] = (x, y, post, comb)
+                    return x
             ext.hc_apply(x.view(R, H, D), y.view(R, D), post.view(R, H), comb.view(R, H, H), None, None)
             return x
-        return post.unsqueeze(-1) * y.float().unsqueeze(-2) + torch.matmul(comb.transpose(-1, -2), x)
+        return post.unsqueeze(-1) * y.float().unsqueeze(-2) + torch.matmul(comb.transpose(-1, -2), x) ###
 
     def tp_export(self, plan, producer):
         # Streams are replicated across TP workers (like the residual), so plain replication
@@ -282,6 +452,15 @@ class HyperConnection(Module):
                 "sinkhorn_iters": self.sinkhorn_iters,
                 "hc_eps": self.hc_eps,
                 "rms_norm_eps": self.rms_eps,
+                "carry_pre": self.carry_pre,
+                "comb": self.comb,
+                "post_scale": self.post_scale,
+                "post_eps": self.post_eps,
+                "key_fn_suffix": self.key_fn_suffix,
+                "key_base_suffix": self.key_base_suffix,
+                "key_scale_suffix": self.key_scale_suffix,
+                "transpose_comb": self.transpose_comb,
+                "pre_scale": self.pre_scale,
             },
             "fn": producer.send(self.fn),
             "base": producer.send(self.base),
@@ -339,7 +518,8 @@ class GatedResidual(Module):
     {key}.input_mix_weight_up.weight and, for the site form, {key}.block_inject_weight.weight.
     """
 
-    FUSED_MAX_R = 8             # the fused decode pair; beyond this the tiled int8 path is cheaper (flat ~37 us on a PRO 6000 vs 53 us fused at 16 rows)
+    FUSED_MAX_R = 8             # the fused decode pair; beyond this the tiled/Triton prefill path is cheaper
+    DECODE_FOLD_MAX_R = 8       # decode row counts where folding hc_apply into gr_mix beats the separate launch
 
     def __init__(
         self,
@@ -370,6 +550,33 @@ class GatedResidual(Module):
         self.rank = 0
         self.tiled = False          # prefill mixes take the tiled deterministic kernel
         self.next_site = None       # GatedResidual whose mix follows this site's apply_ (link_sites)
+        self._ws_cache = None       # cached decode-class workspace views from g_tensor_cache
+        self._xw_cache = None       # cached decode-class weighted stream view from g_tensor_cache
+
+    @staticmethod
+    def _load_proj_weight(config: Config, key_prefix: str, device: torch.device | str) -> torch.Tensor:
+        stc = config.stc
+        w_key = f"{key_prefix}.weight"
+        if stc.has_tensor(w_key) or not stc.has_tensor_group(key_prefix, [["sv", "svh"], ["su", "suh"], "trellis"]):
+            return stc.get_tensor(w_key, device, no_defer = True, arena = False)
+
+        # Fallback for checkpoints with EXL3-quantized hyper-connection projections
+        from .linear import Linear
+        dev = torch.device(device)
+        trellis_key = f"{key_prefix}.trellis"
+        shape = stc.find_stc(trellis_key).get_tensor_meta(trellis_key)[trellis_key]["shape"]
+        in_f, out_f = shape[0] * 16, shape[1] * 16
+        recon_dev = dev if dev.type != "cpu" else (
+            torch.device("cuda") if torch.cuda.is_available() else dev
+        )
+        with stc.eager_load():
+            lin = Linear(config, key_prefix, in_f, out_f, qmap = None, pad_to = 16)
+            lin.load(recon_dev)
+            try:
+                w = lin.inner.get_weight_tensor().T.to(device = dev, dtype = torch.half).contiguous()
+            finally:
+                lin.unload()
+        return w
 
     @override
     def load(self, device: torch.device, keep_source_weights: bool = False, **kwargs):
@@ -381,8 +588,8 @@ class GatedResidual(Module):
         self.norm_w_raw = stc.get_tensor(f"{self.key}.hc_norm.weight", device, no_defer = True)
         # Sources only: _prepare copies them into the kernel layouts, so keep them out of the
         # loader's slab blocks or the dead copies stay resident
-        down = stc.get_tensor(f"{self.key}.input_mix_weight_down.weight", device, no_defer = True, arena = False)
-        up = stc.get_tensor(f"{self.key}.input_mix_weight_up.weight", device, no_defer = True, arena = False)
+        down = self._load_proj_weight(self.config, f"{self.key}.input_mix_weight_down", device)
+        up = self._load_proj_weight(self.config, f"{self.key}.input_mix_weight_up", device)
         inject = stc.get_tensor(f"{self.key}.block_inject_weight.weight", device,
                                 no_defer = True, arena = False) if self.use_combine else None
         self._prepare(down, up, inject, keep_source_weights)
@@ -432,6 +639,7 @@ class GatedResidual(Module):
         super().unload()
         self.norm_w_raw = self.norm_w = self.w_h = None
         self.down_h = self.up_h = self.upx_h = self.inject_h = self.proj_h = None
+        self._ws_cache = self._xw_cache = None
 
     @override
     def get_tensors(self):
@@ -515,20 +723,22 @@ class GatedResidual(Module):
 
     def _tiled_tables(self, ws):
         """Per-call int8 hi/lo tables (+ per-row fp32 scales) for the tiled kernel, derived from
-        the resident fp16 tables: det_quant_weight is a deterministic per-row split, so the
-        bytes match a stored copy. up goes back to its checkpoint orientation first."""
+        the resident fp16 tables: det_quant_weight / det_quant_upx are deterministic per-row splits,
+        so the bytes match a stored copy."""
         H, Dh = self.hc_mult, self.hidden_size
         Mpad = self.proj_h.shape[0]
         proj_i8 = ws((2, Mpad, H * Dh), torch.int8)
         proj_sb = ws((Mpad,), torch.float)
         ext.det_quant_weight(self.proj_h, proj_i8, proj_sb)
-        up = ws((H * Dh, self.rank), torch.half).view(H, Dh // 4, 4, self.rank)
-        up.copy_(self.upx_h.permute(0, 1, 3, 2))
-        up = up.view(H * Dh, self.rank)
         up_i8 = ws((2, H * Dh, self.rank), torch.int8)
         up_sb = ws((H * Dh,), torch.float)
-        ext.det_quant_weight(up, up_i8, up_sb)
+        ext.det_quant_upx(self.upx_h, up_i8, up_sb)
         return proj_i8, proj_sb, up_i8, up_sb
+
+    def _use_fast_mix(self, params: dict | None) -> bool:
+        """Non-TP prefill fast path (fp16 Tensor-Core Triton kernels); TP keeps the deterministic
+        int8 gr_mix_tiled path so replicated routing stays bit-identical across GPUs."""
+        return _gr_mix_fast_enable and self.tiled and (params is None or "backend" not in params)
 
     def _mix(self, streams: torch.Tensor, cached: bool = True, params: dict | None = None):
         """streams (b, s, H, D) fp32 -> (post (R, H) fp32 or None, mixed (R, D) half).
@@ -544,61 +754,162 @@ class GatedResidual(Module):
         dev = s3.device
         xw = self._weighted_copy(s3, params)
 
+        pend = params.get("hc_pending") if params is not None else None
+        if R > self.FUSED_MAX_R and self._use_fast_mix(params):
+            from .gated_residual_triton import gr_mix_triton
+            y_prev = post_prev = None
+            can_fold = (
+                pend is not None and pend[3] is None
+                and pend[0].data_ptr() == s3.data_ptr()
+                and pend[0].device == dev and pend[0].shape == streams.shape
+            )
+            if can_fold:
+                y_prev, post_prev = pend[1], pend[2]
+            elif pend is not None:
+                if pend[0].data_ptr() != s3.data_ptr():
+                    _warn_hc_pending_mismatch(pend, streams)
+                hc_flush(params)
+            try:
+                post, mixed = gr_mix_triton(
+                    s3, self.w_h, self.proj_h, self.upx_h,
+                    self.rms_eps, self.rank, self.proj_m, self.use_combine,
+                    y_prev = y_prev, post_prev = post_prev,
+                )
+                if can_fold:
+                    params.pop("hc_pending", None)
+                return post, mixed
+            except NoFittingConfig:
+                if can_fold:
+                    hc_flush(params)
+                pend = None
+
         if R <= self.FUSED_MAX_R:
             # Decode/MTP-class row counts (the fused path's whole domain) take bucketed
             # workspaces from the per-device static cache, shared by every GatedResidual site
             # on the device: a site's outputs are consumed (block input, apply_) before the
-            # next site mixes on the same stream, so one set per device suffices and no
-            # per-site statics are needed. Sized by numel, so a rebuilt proj_h with another rank
-            # simply lands in a different bucket; nearby R share a backing via slices.
-            def ws(numel, dtype, tag):
-                if cached:
-                    return g_tensor_cache.get_bucketed(dev, numel, dtype, tag)
-                return torch.empty((numel,), dtype = dtype, device = dev)
+            # next site mixes on the same stream, so one set per device suffices. Cache the
+            # sliced views per site (invalidated on cache drop/replacement) to avoid ~380
+            # g_tensor_cache string-key lookups per decode token. Two tiny post slots ping-pong
+            # so a folded post_prev from the previous site never aliases this site's post out.
+            y_prev = post_prev = None
+            if pend is not None:
+                can_fold = (
+                    _gr_mix_fast_enable
+                    and R <= self.DECODE_FOLD_MAX_R
+                    and self.rank > 0 and self.rank % 2 == 0
+                    and xw is None and pend[3] is None
+                    and pend[0].data_ptr() == s3.data_ptr()
+                    and pend[0].device == dev and pend[0].shape == streams.shape
+                )
+                if can_fold:
+                    y_prev, post_prev = pend[1], pend[2]
+                    params.pop("hc_pending", None)
+                else:
+                    if pend[0].data_ptr() != s3.data_ptr():
+                        _warn_hc_pending_mismatch(pend, streams)
+                    hc_flush(params)
             M = self.proj_m + 1
-            dots = ws(R * M * H, torch.float, "gr_mix_dots").view(R, M, H)
-            post = ws(R * H, torch.float, "gr_mix_post").view(R, H) if self.use_combine else None
-            mixed = ws(R * Dh, torch.half, "gr_mix_mixed").view(R, Dh)
-            ext.gr_mix(s3, xw, self.proj_h[: self.proj_m], self.upx_h, self.w_h, self.rms_eps, dots, post, mixed)
-        elif self.tiled:
-            # Prefill-shaped workspaces are per-call (pow2-rounded so the caching allocator
-            # reuses segments across chunk sizes), never statics
-            def ws(shape, dtype):
-                numel = math.prod(shape)
-                buf = torch.empty((1 << (numel - 1).bit_length(),), dtype = dtype, device = dev)
-                return buf[: numel].view(shape)
-            Mpad = self.proj_h.shape[0]
-            proj_i8, proj_sb, up_i8, up_sb = self._tiled_tables(ws)
-            S = ext.gr_mix_tiled_slices(R, Dh, Mpad)
-            Rpad = -(-R // 64) * 64
-            post = ws((R, H), torch.float) if self.use_combine else None
-            mixed = ws((R, Dh), torch.half)
-            ext.gr_mix_tiled(
-                s3, self.w_h, proj_i8, proj_sb, up_i8, up_sb, self.rms_eps, self.proj_m,
-                ws((S, Rpad, Mpad), torch.float), ws((S, Rpad), torch.float), ws((R, H), torch.float),
-                ws((2, R, self.rank), torch.int8), ws((R, self.rank // 64), torch.float), post, mixed
-            )
+            if cached:
+                ws_key = (g_tensor_cache.gen, id(g_tensor_cache.cache), R, Dh, M, self.use_combine, dev)
+                wc = self._ws_cache
+                if wc is not None and wc[0] == ws_key:
+                    dots, post0, post1, mixed = wc[1]
+                else:
+                    dots = g_tensor_cache.get_bucketed(dev, R * M * H, torch.float, "gr_mix_dots").view(R, M, H)
+                    if self.use_combine:
+                        post0 = g_tensor_cache.get_bucketed(dev, R * H, torch.float, "gr_mix_post").view(R, H)
+                        post1 = g_tensor_cache.get_bucketed(dev, R * H, torch.float, "gr_mix_post_b").view(R, H)
+                    else:
+                        post0 = post1 = None
+                    mixed = g_tensor_cache.get_bucketed(dev, R * Dh, torch.half, "gr_mix_mixed").view(R, Dh)
+                    self._ws_cache = (ws_key, (dots, post0, post1, mixed))
+                if post0 is None:
+                    post = None
+                elif post_prev is not None and post0.data_ptr() == post_prev.data_ptr():
+                    post = post1
+                else:
+                    post = post0
+            else:
+                dots = torch.empty((R, M, H), dtype = torch.float, device = dev)
+                post = torch.empty((R, H), dtype = torch.float, device = dev) if self.use_combine else None
+                mixed = torch.empty((R, Dh), dtype = torch.half, device = dev)
+            ext.gr_mix(s3, xw, self.proj_h[: self.proj_m], self.upx_h, self.w_h, self.rms_eps, dots, post, mixed,
+                       y_prev, post_prev)
         else:
-            self._require_source_weights("the cuBLAS path")
-            post = torch.empty((R, H), dtype = torch.float, device = dev) \
-                if self.use_combine else None
-            normed = torch.empty((R * H, Dh), dtype = torch.half, device = dev)
-            ext.rms_norm(s3.view(R * H, Dh), self.w_h, normed,
-                         self.rms_eps, 0.0, 1.0, False, False, H)
-            dm = torch.matmul(normed.view(R, H * Dh), self.proj_h[: self.proj_m].t())  # (R, rank [+ H])
-            t = F.silu(dm[:, : self.rank] / H)
-            if self.use_combine:
-                post.copy_(2.0 * torch.sigmoid(dm[:, self.rank :].float() / H))
-            g = torch.matmul(t, self.up_h.t())                             # (R, H * Dh)
-            mixed = (torch.sigmoid(g.float()).view(R, H, Dh)
-                     * normed.float().view(R, H, Dh)).mean(dim = -2).half()
+            sub = _gr_sub_chunk if (_gr_sub_chunk > 0 and R > _gr_sub_chunk) else R
+            if self.tiled:
+                y_prev = post_prev = None
+                can_fold = (
+                    pend is not None and pend[3] is None
+                    and pend[0].data_ptr() == s3.data_ptr()
+                    and pend[0].device == dev and pend[0].shape == streams.shape
+                )
+                if can_fold:
+                    y_prev, post_prev = pend[1], pend[2]
+                    params.pop("hc_pending", None)
+                elif pend is not None:
+                    if pend[0].data_ptr() != s3.data_ptr():
+                        _warn_hc_pending_mismatch(pend, streams)
+                    hc_flush(params)
+                # Prefill-shaped workspaces are per-call (pow2-rounded so the caching allocator
+                # reuses segments across chunk sizes), never statics
+                def ws(shape, dtype):
+                    numel = math.prod(shape)
+                    buf = torch.empty((1 << (numel - 1).bit_length(),), dtype = dtype, device = dev)
+                    return buf[: numel].view(shape)
+                Mpad = self.proj_h.shape[0]
+                proj_i8, proj_sb, up_i8, up_sb = self._tiled_tables(ws)
+                post = ws((R, H), torch.float) if self.use_combine else None
+                mixed = ws((R, Dh), torch.half)
+                for r0 in range(0, R, sub):
+                    r1 = min(r0 + sub, R)
+                    Rn = r1 - r0
+                    S = ext.gr_mix_tiled_slices(Rn, Dh, Mpad)
+                    Rpad = -(-Rn // 64) * 64
+                    ext.gr_mix_tiled(
+                        s3[r0:r1], self.w_h, proj_i8, proj_sb, up_i8, up_sb, self.rms_eps, self.proj_m,
+                        ws((S, Rpad, Mpad), torch.float), ws((S, Rpad), torch.float), ws((Rn, H), torch.float),
+                        ws((2, Rn, self.rank), torch.int8), ws((Rn, self.rank // 64), torch.float),
+                        post[r0:r1] if post is not None else None, mixed[r0:r1],
+                        y_prev[r0:r1] if y_prev is not None else None,
+                        post_prev[r0:r1] if post_prev is not None else None,
+                    )
+            else:
+                if pend is not None:
+                    if pend[0].data_ptr() != s3.data_ptr():
+                        _warn_hc_pending_mismatch(pend, streams)
+                    hc_flush(params)
+                self._require_source_weights("the cuBLAS path")
+                post = torch.empty((R, H), dtype = torch.float, device = dev) \
+                    if self.use_combine else None
+                mixed = torch.empty((R, Dh), dtype = torch.half, device = dev)
+                for r0 in range(0, R, sub):
+                    r1 = min(r0 + sub, R)
+                    Rn = r1 - r0
+                    normed = torch.empty((Rn * H, Dh), dtype = torch.half, device = dev)
+                    ext.rms_norm(s3[r0:r1].view(Rn * H, Dh), self.w_h, normed,
+                                 self.rms_eps, 0.0, 1.0, False, False, H)
+                    dm = torch.matmul(normed.view(Rn, H * Dh), self.proj_h[: self.proj_m].t())  # (Rn, rank [+ H])
+                    t = F.silu(dm[:, : self.rank] / H)
+                    if self.use_combine:
+                        post[r0:r1].copy_(2.0 * torch.sigmoid(dm[:, self.rank :].float() / H))
+                    g = torch.matmul(t, self.up_h.t())                             # (Rn, H * Dh)
+                    mixed[r0:r1].copy_((torch.sigmoid(g.float()).view(Rn, H, Dh)
+                                        * normed.float().view(Rn, H, Dh)).mean(dim = -2).half())
         return post, mixed
 
     def mix(self, streams: torch.Tensor, params: dict):
         """(b, s, H, D) fp32 -> (inject gates (b, s, H) fp32, None, collapsed (b, s, D) half)."""
         b, s = streams.shape[:2]
         post, mixed = self._mix(streams, params = params)
-        return post.view(b, s, self.hc_mult), None, mixed.view(b, s, self.hidden_size)
+        mixed = mixed.view(b, s, self.hidden_size)
+        if params is not None and params.get("_gr_export_next") is self:
+            params.pop("_gr_export_next", None)
+            states = params.get("export_states")
+            if states is None:
+                states = params["export_states"] = []
+            states.append(mixed.to(torch.half, copy = True).clamp_(-65504.0, 65504.0))
+        return post.view(b, s, self.hc_mult), None, mixed
 
     def mix_norm(self, streams: torch.Tensor, params: dict, norm):
         """HyperConnection.mix_norm interface: the norm is never folded here (normed False)"""
@@ -617,20 +928,53 @@ class GatedResidual(Module):
         Conversion must NOT run the in-place path: the capture and advance passes forward the
         SAME stored input states twice (mHC apply_ has the same guard)."""
         if "quant_preserve" in params or "capture" in params:
+            if "hc_pending" in params:
+                hc_flush(params)
             return x + post.unsqueeze(-1) * y.float().unsqueeze(-2)
+        if "hc_pending" in params:
+            hc_flush(params)
         b, s = x.shape[:2]
         R = b * s
         y2 = y.reshape(R, self.hidden_size)
         if y2.dtype not in (torch.half, torch.float):
             y2 = y2.half()
         x3 = x.view(R, self.hc_mult, self.hidden_size)
+        nxt = self.next_site
+        # Prefill (Triton fast path or deterministic tiled path, including TP) and non-TP decode
+        # (R <= DECODE_FOLD_MAX_R): defer the residual update into the next linked GatedResidual
+        # site's mix so hc_apply is fused (no separate launch or xw copy). Any non-GatedResidual
+        # reader, device boundary, or MTP state tap flushes params["hc_pending"] via hc_flush().
+        can_defer_prefill = (
+            R > self.FUSED_MAX_R
+            and nxt is not None and nxt.w_h is not None and nxt.w_h.device == x.device
+            and nxt.tiled
+        )
+        can_defer_decode = (
+            _gr_mix_fast_enable
+            and R <= self.DECODE_FOLD_MAX_R
+            and nxt is not None and nxt.w_h is not None and nxt.w_h.device == x.device
+            and nxt.rank > 0 and nxt.rank % 2 == 0
+            and "backend" not in params
+        )
+        if (
+            (can_defer_prefill or can_defer_decode)
+            and not params.get("export_state_layers")
+            and x.is_contiguous() and x.dtype == torch.float
+        ):
+            params["hc_pending"] = (x, y2.contiguous(), post.reshape(R, self.hc_mult).contiguous(), None)
+            return x
         # Decode-class rows: also emit the successor's weighted stream copy for its fused mix
         # (the prefill path applies the weight itself). Same static bucket for every site on
         # the device: the copy is consumed by the very next mix on the stream.
-        nxt = self.next_site
         xw = None
         if nxt is not None and R <= self.FUSED_MAX_R and nxt.w_h is not None and nxt.w_h.device == x.device:
-            xw = g_tensor_cache.get_bucketed(x.device, x3.numel(), torch.float, "gr_apply_xw").view(x3.shape)
+            xw_key = (g_tensor_cache.gen, id(g_tensor_cache.cache), R, self.hc_mult, self.hidden_size, x.device)
+            xc = self._xw_cache
+            if xc is not None and xc[0] == xw_key:
+                xw = xc[1]
+            else:
+                xw = g_tensor_cache.get_bucketed(x.device, x3.numel(), torch.float, "gr_apply_xw").view(x3.shape)
+                self._xw_cache = (xw_key, xw)
         ext.hc_apply(
             x3,
             y2.contiguous(),
@@ -644,12 +988,19 @@ class GatedResidual(Module):
         return x
 
     @override
+    def prepare_for_device(self, x: torch.Tensor, params: dict) -> torch.Tensor:
+        if "hc_pending" in params and x.device != self.device:
+            hc_flush(params)
+        return super().prepare_for_device(x, params)
+
+    @override
     def forward(self, x: torch.Tensor, params: dict, out_dtype: torch.dtype | None = None):
         """Final-mixer form only: collapse the stream stack."""
         assert not self.use_combine, "site-form GatedResidual is consumed via mix()/apply_()"
         # MTP trunk tap: models without a final norm export the PRE-collapse stream stack here
         # (flattened), the analog of the RMSNorm export hook
         if self.key in params.get("export_state_norm_keys", ()):
+            hc_flush(params)
             states = params.get("export_states")
             if states is None:
                 states = params["export_states"] = []
@@ -658,6 +1009,12 @@ class GatedResidual(Module):
         # Conversion passes hold this output while other modules run; give them fresh tensors
         _, mixed = self._mix(x, cached = "capture" not in params and "quant_preserve" not in params, params = params)
         mixed = mixed.view(b, s, self.hidden_size)
+        if params.get("_gr_export_next") is self:
+            params.pop("_gr_export_next", None)
+            states = params.get("export_states")
+            if states is None:
+                states = params["export_states"] = []
+            states.append(mixed.to(torch.half, copy = True).clamp_(-65504.0, 65504.0))
         dt = out_dtype or self.out_dtype
         return mixed if dt is None else mixed.to(dt)
 
@@ -700,12 +1057,14 @@ class HyperHead(Module):
     mean = True (GLM5.3): parameterless unweighted mean over the streams, no tensors."""
 
     def __init__(self, config: Config, key: str, hc_mult: int, rms_norm_eps: float, hc_eps: float,
-                 mean: bool = False):
+                 mean: bool = False, carry_pre: bool = False):
         super().__init__(config = config, key = key, qmap = None)
         self.hc_mult = hc_mult
         self.rms_eps = rms_norm_eps
         self.hc_eps = hc_eps
-        self.mean = mean
+        # carry_pre (V4.1): collapse with the last site's pre weights, no tensors of its own (as mean)
+        self.mean = mean or carry_pre
+        self.carry_pre = carry_pre
         self.norm = RMSNorm(config, f"{key}.norm", rms_norm_eps, unweighted = True,
                             out_dtype = torch.float)
         self.register_submodule(self.norm)
@@ -772,6 +1131,7 @@ class HyperHead(Module):
                 "hc_eps": self.hc_eps,
                 # GLM5.3: parameterless mean over the streams (fn/base/scale are None)
                 "mean": self.mean,
+                "carry_pre": self.carry_pre,
             },
             "fn": producer.send(self.fn),
             "base": producer.send(self.base),
@@ -797,6 +1157,8 @@ class HyperHead(Module):
     @override
     def forward(self, x: torch.Tensor, params: dict, out_dtype: torch.dtype | None = None):
         hc_flush(params)
+        if self.carry_pre:
+            return torch.matmul(to_device(params["hc_pre"], x.device).unsqueeze(-2), x).squeeze(-2)
         if self.mean:
             return x.mean(dim = 2)
         b, s, H, D = x.shape
@@ -822,3 +1184,164 @@ class HyperHead(Module):
         mixes = F.linear(flat, self.fn)
         pre = torch.sigmoid(mixes * self.scale + self.base) + self.hc_eps
         return (pre.unsqueeze(-1) * x).sum(dim = 2)
+
+
+class WideResidual(Module):
+    """Static-weight multi-stream residual (NemoChonk / Mistral 5 Wide Residual):
+      - Read (mix_norm / forward): alpha = sigmoid(read_logit); y = sum_s alpha[s] * streams[:, :, s]
+      - Write (apply_):            w = 2 * sigmoid(write_logit)
+                                   gamma = 1 - max_forget * sigmoid(-retention_logit)
+                                   streams[:, :, s] = gamma[s] * streams[:, :, s] + w[s] * y
+
+    Implements the same TransformerBlock attn_hc/mlp_hc site interface as HyperConnection and
+    GatedResidual. With use_write=False it acts as the final stream readout module (forward()).
+    Supports split read/write tensor keys (e.g. shortcut_moe_reader.read_logit +
+    ffn_connection.writer.*) so compilation preserves all tensors.
+    """
+
+    def __init__(
+        self,
+        config: Config | None,
+        key: str,
+        hc_mult: int,
+        max_forget: float = 0.1,
+        key_read: str | None = None,
+        key_write: str | None = None,
+        key_retention: str | None = None,
+        use_write: bool = True,
+        out_dtype: torch.dtype | None = None,
+    ):
+        super().__init__(config = config, key = key, qmap = None)
+        self.hc_mult = hc_mult
+        self.max_forget = max_forget
+        self.use_write = use_write
+        self.key_read = key_read if key_read is not None else (
+            f"{key}.reader.read_logit" if use_write else f"{key}.read_logit"
+        )
+        self.key_write = (key_write if key_write is not None else f"{key}.writer.write_logit") if use_write else None
+        self.key_retention = (
+            key_retention if key_retention is not None else f"{key}.writer.retention_logit"
+        ) if use_write else None
+        self.out_dtype = out_dtype
+        self.read_logit = None
+        self.write_logit = None
+        self.retention_logit = None
+        self._alpha = None
+        self._w = None
+        self._gamma = None
+
+    def _tensor_names(self):
+        return [k for k in (self.key_read, self.key_write, self.key_retention) if k is not None]
+
+    def _precompute(self):
+        self._alpha = torch.sigmoid(self.read_logit.float()).view(1, 1, self.hc_mult, 1).contiguous()
+        if self.use_write:
+            self._w = (2.0 * torch.sigmoid(self.write_logit.float())).view(1, 1, self.hc_mult, 1).contiguous()
+            self._gamma = (
+                1.0 - self.max_forget * torch.sigmoid(-self.retention_logit.float())
+            ).view(1, 1, self.hc_mult, 1).contiguous()
+
+    @override
+    def load(self, device: torch.device, **kwargs):
+        super().load(device, **kwargs)
+        stc = self.config.stc
+        self.read_logit = stc.get_tensor(self.key_read, device, allow_bf16 = True, no_defer = True)
+        if self.use_write:
+            self.write_logit = stc.get_tensor(self.key_write, device, allow_bf16 = True, no_defer = True)
+            self.retention_logit = stc.get_tensor(self.key_retention, device, allow_bf16 = True, no_defer = True)
+        self._precompute()
+
+    @override
+    def unload(self):
+        super().unload()
+        self.read_logit = self.write_logit = self.retention_logit = None
+        self._alpha = self._w = self._gamma = None
+
+    @override
+    def get_tensors(self):
+        t = {}
+        if self.read_logit is not None:
+            t[self.key_read] = self.read_logit.contiguous()
+        if self.write_logit is not None and self.key_write is not None:
+            t[self.key_write] = self.write_logit.contiguous()
+        if self.retention_logit is not None and self.key_retention is not None:
+            t[self.key_retention] = self.retention_logit.contiguous()
+        return t
+
+    @override
+    def weights_numel(self):
+        return self.hc_mult * (3 if self.use_write else 1)
+
+    @override
+    def get_compile_sizes(self, stc):
+        return [stc.get_tensor_size(k) for k in self._tensor_names()]
+
+    @override
+    def get_compile_tensors(self, stc):
+        return {k: stc.get_tensor(k, allow_bf16 = True) for k in self._tensor_names()}
+
+    @override
+    def optimizer_targets(self):
+        return []
+
+    def mix_norm(self, streams: torch.Tensor, params: dict, norm):
+        if "hc_pending" in params:
+            hc_flush(params)
+        y = (streams * self._alpha).sum(dim = 2)
+        return self._w, self._gamma, y, False
+
+    def apply_(
+        self,
+        x: torch.Tensor,
+        y: torch.Tensor,
+        post: torch.Tensor,
+        comb: torch.Tensor | None,
+        params: dict,
+    ):
+        if "hc_pending" in params:
+            hc_flush(params)
+        delta = post * y.float().unsqueeze(2)
+        if "quant_preserve" in params or "capture" in params:
+            return x * comb + delta
+        x.mul_(comb).add_(delta)
+        return x
+
+    @override
+    def forward(self, x: torch.Tensor, params: dict, out_dtype: torch.dtype | None = None):
+        assert not self.use_write, "site-form WideResidual is consumed via mix_norm()/apply_()"
+        if "hc_pending" in params:
+            hc_flush(params)
+        out = (x * self._alpha).sum(dim = 2)
+        dt = out_dtype or self.out_dtype
+        return out if dt is None else out.to(dt)
+
+    def tp_export(self, plan, producer):
+        return {
+            "cls": WideResidual,
+            "kwargs": {
+                "key": self.key,
+                "hc_mult": self.hc_mult,
+                "max_forget": self.max_forget,
+                "key_read": self.key_read,
+                "key_write": self.key_write,
+                "key_retention": self.key_retention,
+                "use_write": self.use_write,
+                "out_dtype": self.out_dtype,
+            },
+            "read_logit": producer.send(self.read_logit),
+            "write_logit": producer.send(self.write_logit) if self.use_write else None,
+            "retention_logit": producer.send(self.retention_logit) if self.use_write else None,
+            "device": self.device,
+        }
+
+    @staticmethod
+    def tp_import(local_context, exported, plan):
+        consumer = local_context["consumer"]
+        module = WideResidual(config = None, **exported["kwargs"])
+        module.read_logit = consumer.recv(exported["read_logit"], cuda = True)
+        if module.use_write:
+            module.write_logit = consumer.recv(exported["write_logit"], cuda = True)
+            module.retention_logit = consumer.recv(exported["retention_logit"], cuda = True)
+        module._precompute()
+        module.device = local_context["device"]
+        return module

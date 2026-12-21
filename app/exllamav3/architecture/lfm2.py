@@ -37,6 +37,7 @@ def read_lfm2_layer_types(config: Config, num_layers: int) -> list[str]:
 
 class Lfm2Config(Config):
     arch_string = "Lfm2ForCausalLM"
+    config_key = None
 
     def __init__(
         self,
@@ -46,6 +47,7 @@ class Lfm2Config(Config):
         super().__init__(
             directory,
             {"text": Lfm2Model},
+            config_key = self.config_key,
             **kwargs,
         )
 
@@ -70,7 +72,9 @@ class Lfm2Config(Config):
 
         # Layers
         self.num_hidden_layers = self.read_cfg(int, "num_hidden_layers", no_default)
-        self.tie_word_embeddings = self.read_cfg(bool, "tie_word_embeddings", False)
+        # transformers defaults to tied embeddings for LFM2 and still accepts the original "tie_embedding" key;
+        # LFM2-1.2B, LFM2-8B-A1B, LFM2-24B-A2B (no key) and LFM2.5-1.2B-Instruct ("tie_embedding") have no lm_head tensor
+        self.tie_word_embeddings = self.read_cfg(bool, ["tie_word_embeddings", "tie_embedding"], True)
         self.layer_types = read_lfm2_layer_types(self, self.num_hidden_layers)
 
         # RoPE
@@ -89,11 +93,10 @@ class Lfm2Model(Model):
     def __init__(
         self,
         config: Lfm2Config,
+        key_prefix: str = "model",
         **kwargs,
     ):
         super().__init__(config, **kwargs)
-
-        key_prefix = "model"
 
         self.modules += [
             Embedding(

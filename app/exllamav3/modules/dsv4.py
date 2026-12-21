@@ -7,11 +7,13 @@ import torch.nn.functional as F
 from ..model.config import Config
 from ..model.model_tp_alloc import TPAllocation
 from .module import Module
-from .linear import Linear
+from .linear import Linear, has_runtime_lora, lora_epoch
+from .quant import LinearFP16, LinearFP16Packed
 from .rmsnorm import RMSNorm
 from ..ext import exllamav3_ext as ext
 from ..util.rope import RopeStyle, yarn_inv_freq
 from ..util.tensor import g_tensor_cache, get_for_device
+from ..util.device_copy import to_device
 from .quant.exl3 import LinearEXL3
 from ..cache.dsa import DSV4LayerState, CacheLayer_dsa
 from .multilinear import MultiLinear
@@ -25,16 +27,19 @@ dsv4_batch_eager = os.environ.get("EXL3_DSV4_BATCH_EAGER", "1") != "0"
 # Capture the batched step as one CUDA graph per (cache layer, B, S) after two warmup
 # runs; EXL3_DSV4_BATCH_GRAPH=0 keeps the eager batched chain
 dsv4_batch_graph = os.environ.get("EXL3_DSV4_BATCH_GRAPH", "1") != "0"
+# Prefill internal sub-chunk size (tokens) for cached causal DSV4/DSA attention, bounding
+# q / out / compressor / indexer query scratch on large chunks; 0 disables
+_dsv4_sub_chunk = int(os.environ.get("EXL3_PREFILL_SUB_CHUNK", "4096"))
 from ..constants import PAGE_SIZE
 
 # Reference: transformers models/deepseek_v4 (paper §2)
 
-def _ext_rope(x, inv_freq, position = 0, position_ids = None):
+def _ext_rope(x, inv_freq, position = 0, position_ids = None, positions = None):
     # In-place GPT-J rotation of a (bsz, seq, heads, rope_dim) tensor via ext.rope. x may be
     # a trailing-slice VIEW of wider heads. De-rotation (paper eq. 26) uses a negated inv_freq
     # table. attn_factor is 1.0 by V4 semantics (yarn mscale never applied to cos/sin).
     ext.rope(
-        x, x, None, None, inv_freq, position, None, position_ids,
+        x, x, None, None, inv_freq, position, positions, position_ids,
         int(RopeStyle.GPTJ), 1.0, None, None, 1e-6, 0.0, 0.0, 0, 1, 0,
     )
 
@@ -127,7 +132,8 @@ class DSV4Compressor:
             cfg, f"{key}.wkv", attn.hidden_size, proj_width, qmap = qmap, out_dtype = torch.half, trim_padded_out = True,
             select_hq_bits = select_hq_bits,
         )
-        self.wgate = wgate if wgate is not None else Linear(
+        # One token per entry (V4.1's rate-1 pools): nothing to pool, so no gate
+        self.wgate = wgate if wgate is not None or compress_rate == 1 and not overlapping else Linear(
             cfg, f"{key}.wgate", attn.hidden_size, proj_width, qmap = qmap, out_dtype = torch.half, trim_padded_out = True,
             select_hq_bits = select_hq_bits,
         )
@@ -137,6 +143,8 @@ class DSV4Compressor:
         self.fused_ready = False
         self.fused_inv_freq = None
         self.fused_norm_w = None
+        self._lora_epoch = -1
+        self._lora_any = False
 
 
     def make_bc(self, inv_freq):
@@ -157,6 +165,8 @@ class DSV4Compressor:
         self.fused_norm_w = self.norm.weight.data
         if self.fused_norm_w.dtype != torch.half:
             self.fused_norm_w = self.fused_norm_w.half().contiguous()
+        if self.wgate is None:
+            return    # gateless: python path (the softmax over one row is the identity)
         wkv_i, wgate_i = self.wkv.inner, self.wgate.inner
         if (
             self.wkv.out_features != self.wkv.out_features_unpadded or
@@ -182,7 +192,7 @@ class DSV4Compressor:
         for tag, inner in [("wkv", wkv_i), ("wgate", wgate_i)]:
             if isinstance(inner, LinearEXL3):
                 args[f"{tag}_exl3"] = inner.bc
-            elif hasattr(inner, "weight") and inner.weight.dtype == torch.half:
+            elif isinstance(inner, LinearFP16) and not isinstance(inner, LinearFP16Packed) and inner.weight.dtype == torch.half:
                 args[f"{tag}_fp16"] = ext.BC_LinearFP16(inner.weight, getattr(inner, "bias", None))
             else:
                 return
@@ -228,16 +238,19 @@ class DSV4Compressor:
         bsz, seq, _ = x.shape
         if not self.fused_ready:
             self._build_fused()
+        if self._lora_epoch != lora_epoch.value:
+            self._lora_epoch = lora_epoch.value
+            self._lora_any = has_runtime_lora(self.wkv, self.wgate)
         # The BC companion bypasses Linear.forward, which must run during conversion so the
-        # capture/override machinery sees the projection inputs
-        use_bc = self.bc is not None and seq <= self.BC_MAX_QLEN and \
+        # capture/override machinery sees the projection inputs, and while a runtime LoRA is attached
+        use_bc = self.bc is not None and seq <= self.BC_MAX_QLEN and not (self._lora_any and params.get("use_lora", True)) and \
             not any(k in params for k in ("capture", "quant_preserve", "ovr", "reconstruct"))
         if use_bc:
             self.bc.run(x[0], buf_kv, buf_gate, ovl, dest_a, dest_b, position, None, None,
                         pool_bt, pool_epp, stage_rel)
         else:
             kv = self.wkv.forward(x, params)[0]
-            gate = self.wgate.forward(x, params)[0]
+            gate = self.wgate.forward(x, params)[0] if self.wgate is not None else kv
             ext.dsv4_compress(
                 kv, gate, buf_kv, buf_gate, ovl, self.ape, self.fused_norm_w,
                 self.norm.rms_norm_eps, self.fused_inv_freq, dest_a, dest_b, position,
@@ -298,7 +311,7 @@ class DSV4Compressor:
 
 
     def modules(self):
-        return [self.wkv, self.wgate, self.norm]
+        return [m for m in (self.wkv, self.wgate, self.norm) if m is not None]
 
 
     def tp_export(self, plan, producer):
@@ -311,7 +324,7 @@ class DSV4Compressor:
                 "overlapping": self.overlapping,
             },
             "wkv": self.wkv.tp_export(plan, producer),
-            "wgate": self.wgate.tp_export(plan, producer),
+            "wgate": self.wgate.tp_export(plan, producer) if self.wgate is not None else None,
             "norm": self.norm.tp_export(plan, producer),
             "ape": producer.send(self.ape),
         }
@@ -322,7 +335,7 @@ class DSV4Compressor:
         consumer = local_context["consumer"]
         def _imp(name):
             e = exported[name]
-            return e["cls"].tp_import(local_context, e, plan)
+            return e["cls"].tp_import(local_context, e, plan) if e is not None else None
         comp = DSV4Compressor(
             attn,
             qmap = None,
@@ -337,6 +350,9 @@ class DSV4Compressor:
 
 
 class DSV4Attention(Module):
+
+    # Query rows per indexer score slab
+    SCORE_SLAB = 256
 
     def __init__(
         self,
@@ -374,7 +390,24 @@ class DSV4Attention(Module):
         idx_wq_b: Linear | None = None,
         idx_weights: Linear | None = None,
         tp_defer_compressors: bool = False,
+        kv_source: int | None = None,
+        kv_owner: DSV4Attention | None = None,
+        indexer_mode: str | None = None,
+        q_head_norm: bool = True,
+        candidate_mode: str | None = None,
+        candidate_topk_blocks: int = 0,
+        candidate_block_size: int = 1,
     ):
+        """
+        V4.1 sharing (DeepSeek-V4.1): runs of layers read one compressed pool and one top-k selection.
+        kv_source: the layer whose pool this one attends over (itself: it compresses; another: it
+        reads that layer's pool through kv_owner, the module, and must load on its device). indexer_mode:
+        "full" scores its own selection (an index source; V4 CSA layers), "shared" takes the latest
+        source's, None attends densely. Index sources of a pool owner key the indexer from the pooled
+        latent (indexer.wk / k_norm) instead of a second compressor. candidate_mode: "source" publishes
+        the top candidate blocks of its scores, "use" selects inside them. q_head_norm: the per-head
+        query norm (absent in V4.1)
+        """
         super().__init__(config = config, key = key, qmap = None)
         self.q_priority = 2 + select_hq_bits
         self.layer_idx = layer_idx
@@ -414,6 +447,14 @@ class DSV4Attention(Module):
         self.indexer = None
         self.idx_wq_b = None
         self.idx_weights = None
+        self.idx_wk = self.idx_k_norm = None
+        self.kv_source = None if layer_type == "sliding" else layer_idx if kv_source is None else kv_source
+        self.kv_owner = kv_owner
+        self.indexer_mode = indexer_mode or ("full" if layer_type == "csa" else None)
+        self.q_head_norm = q_head_norm
+        self.candidate_mode = candidate_mode
+        self.candidate_topk_blocks = candidate_topk_blocks
+        self.candidate_block_size = candidate_block_size
         self.inv_freq_main = None
         self.inv_freq_compress = None
         self.wo_a_multi = None
@@ -426,6 +467,9 @@ class DSV4Attention(Module):
         self._one_idx = None
         self._fan_scratch = {}
         self._bgraph_state = {}
+        # Runtime LoRA routing, refreshed when an adapter is attached or detached (_lora_refresh)
+        self._lora_epoch = -1
+        self._lora_any = False
 
         if num_q_heads == 0:
             # Zero-width TP shard: no weights, no state, no caps (keeps the rank out of
@@ -503,7 +547,7 @@ class DSV4Attention(Module):
         )
         self.idx_wq_b = idx_wq_b
         self.idx_weights = idx_weights
-        if layer_type in ("csa", "hca") and not tp_defer_compressors:
+        if self.kv_source == layer_idx and not tp_defer_compressors:
             self.compressor = DSV4Compressor(
                 self,
                 f"{key}.compressor",
@@ -523,7 +567,7 @@ class DSV4Attention(Module):
                 qmap = qmap,
                 select_hq_bits = select_hq_bits
             )
-        if layer_type == "csa" and self.idx_wq_b is None:
+        if self.indexer_mode == "full" and self.idx_wq_b is None:
             self.idx_wq_b = Linear(
                 config,
                 f"{key}.indexer.wq_b",
@@ -546,6 +590,10 @@ class DSV4Attention(Module):
                 out_dtype = torch.half,
                 pad_to = 1,
             )
+        if self.indexer_mode == "full" and self.compressor is not None and self.indexer is None:
+            # V4.1: index keys from the pooled latent, no indexer compressor
+            self.idx_wk = Linear(config, f"{key}.indexer.wk", head_dim, index_head_dim, out_dtype = torch.half)
+            self.idx_k_norm = RMSNorm(config, f"{key}.indexer.k_norm", rms_norm_eps)
 
         for m in [
             self.q_a,
@@ -556,6 +604,8 @@ class DSV4Attention(Module):
             *self.wo_a,
             self.wo_b,
             self.idx_wq_b,
+            self.idx_wk,
+            self.idx_k_norm,
             self.idx_weights
         ]:
             self.register_submodule(m)
@@ -589,6 +639,9 @@ class DSV4Attention(Module):
         self._one_idx = None
         self._fan_scratch = {}
         self._bgraph_state = {}
+        # Runtime LoRA routing, refreshed when an adapter is attached or detached (_lora_refresh)
+        self._lora_epoch = -1
+        self._lora_any = False
 
         # Hybrid cache pattern: fixed-size per-slot recurrent state (SWA ring, compressor
         # sub-window buffers, overlap snapshots) plus, for CSA/HCA layers, paged pools that
@@ -598,7 +651,7 @@ class DSV4Attention(Module):
         self.recurrent_layers = []
         self.tp_recurrent_lookup = {}
         self.cache_layers = []
-        if self.layer_type in ("csa", "hca"):
+        if self.kv_source == layer_idx:
             self.caps.update({"kv_cache": True})
 
 
@@ -629,7 +682,20 @@ class DSV4Attention(Module):
         self.kv_norm_w = self.kv_norm.weight.data
         self.q_ones = torch.ones(self.head_dim, dtype = self.kv_norm_w.dtype, device = device)
 
-        if self.compressor is not None:
+        # (During conversion the owner is already unloaded and its pool arrives through the preserved params)
+        if self.kv_owner is not None and self.kv_owner.device is not None and \
+            torch.device(self.kv_owner.device) != torch.device(device):
+            raise RuntimeError(
+                f"{self.key}: reads the compressed KV pool of layer {self.kv_source} ({self.kv_owner.key}), which "
+                f"loaded on {self.kv_owner.device}; a split has to keep every layer of a pool group on one device "
+                f"(V4.1 groups start at the kv_source_layer_ids). Adjust the split (-gs) or offload experts (-mcl)"
+            )
+        if self.idx_wk is not None:
+            # V4.1 compressor: no position bias, and the latent leaves the compress kernel unrotated so
+            # the index key can be taken from it; both are rotated in _indexer_keys
+            self.compressor.ape = torch.zeros((self.compress_rate, self.head_dim), dtype = torch.float, device = device)
+            self.compressor.make_bc(torch.zeros_like(self.inv_freq_compress))
+        elif self.compressor is not None:
             self.compressor.ape = stc.get_tensor(f"{self.compressor.key}.ape", device, no_defer = True, arena = False).float().contiguous()
             self.compressor.make_bc(self.inv_freq_compress)
         if self.indexer is not None:
@@ -665,6 +731,9 @@ class DSV4Attention(Module):
         self._one_idx = None
         self._fan_scratch = {}
         self._bgraph_state = {}
+        # Runtime LoRA routing, refreshed when an adapter is attached or detached (_lora_refresh)
+        self._lora_epoch = -1
+        self._lora_any = False
         self._bc_dsa_batch = {}
         self._bc_dsa = {}
         self.wo_a_multi = None
@@ -711,7 +780,7 @@ class DSV4Attention(Module):
                 storage_dev += l.storage_size()
         for comp in (self.compressor, self.indexer):
             if comp is not None:
-                storage_dev += comp.wkv.storage_size() + comp.wgate.storage_size()
+                storage_dev += sum(l.storage_size() for l in (comp.wkv, comp.wgate) if l is not None)
         for rl in self.recurrent_layers:
             storage_dev += rl.storage_size()
         for cl in self.cache_layers:
@@ -768,7 +837,16 @@ class DSV4Attention(Module):
                 "rope_scaling": self.rope_scaling,
                 "rms_norm_eps": self.rms_norm_eps,
                 "out_dtype": self.out_dtype,
+                "kv_source": self.kv_source,
+                "indexer_mode": self.indexer_mode,
+                "q_head_norm": self.q_head_norm,
+                "candidate_mode": self.candidate_mode,
+                "candidate_topk_blocks": self.candidate_topk_blocks,
+                "candidate_block_size": self.candidate_block_size,
             },
+            # A reader links to its pool owner's rank-local instance on import (every rank holds every
+            # attention layer, the pools replicated)
+            "kv_owner_key": self.kv_owner.key if self.kv_owner is not None else None,
             "num_q_heads": self.num_q_heads,
             "o_groups": self.o_groups,
             **{name: _export(getattr(self, name, None)) for name in (
@@ -780,6 +858,8 @@ class DSV4Attention(Module):
                 "wo_b",
                 "idx_wq_b",
                 "idx_weights",
+                "idx_wk",
+                "idx_k_norm",
             )},
             "wo_a": [l.tp_export(plan, producer) for l in self.wo_a],
             "sinks": producer.send(self.sinks),
@@ -846,6 +926,15 @@ class DSV4Attention(Module):
             tp_defer_compressors = True,
         )
         module.tp_mode = True
+        # V4.1's pool owner with a full indexer and no indexer compressor keys the indexer from the pool
+        # itself; the constructor makes these only next to a compressor, which TP attaches afterwards
+        module.idx_wk = _import("idx_wk")
+        module.idx_k_norm = _import("idx_k_norm")
+        # A layer reading another layer's pool links to that layer's rank-local instance, imported before it
+        owner_key = exported.get("kv_owner_key")
+        if owner_key is not None:
+            module.kv_owner = next((sm for m in local_context["modules"] for sm in m if sm.key == owner_key), None)
+            assert module.kv_owner is not None, f"{key}: no module {owner_key} in this TP worker to read the pool of"
 
         if num_groups:
             consumer = local_context["consumer"]
@@ -892,7 +981,9 @@ class DSV4Attention(Module):
         self.kv_norm_w = self.kv_norm.weight.data
         self.q_ones = torch.ones(self.head_dim, dtype = self.kv_norm_w.dtype, device = device)
         if self.compressor is not None:
-            self.compressor.make_bc(self.inv_freq_compress)
+            # A V4.1 pool owner that keys its indexer from the pool rotates nothing here, as in load()
+            freq = torch.zeros_like(self.inv_freq_compress) if self.idx_wk is not None else self.inv_freq_compress
+            self.compressor.make_bc(freq)
         if self.indexer is not None:
             self.indexer.make_bc(self.inv_freq_compress)
         for rl in self.recurrent_layers:
@@ -909,18 +1000,28 @@ class DSV4Attention(Module):
         return self.inv_freq_main_neg if self.layer_type == "sliding" else self.inv_freq_compress_neg
 
 
-    def _project_qkv(self, x, params, position):
+    def _project_qkv(self, x, params, position, positions = None):
         """Shared front: q_a/q_norm/q_b and wkv, then ONE in-place ext.rope call that also
         applies both head norms (unweighted per-head q norm via a ones weight, weighted
-        kv_norm) before rotating the trailing rope slice (rotate_offset)."""
+        kv_norm) before rotating the trailing rope slice (rotate_offset). Without the q head
+        norm (V4.1) the query is rotated on its own."""
         bsz, seq, _ = x.shape
         rd = self.rope_head_dim
         q_res = self.q_norm.forward(self.q_a.forward(x, params), params, out_dtype = torch.half)
         q = self.q_b.forward(q_res, params).view(bsz, seq, self.num_q_heads, self.head_dim)
         kv = self.wkv.forward(x, params).view(bsz, seq, 1, self.head_dim)
+        if not self.q_head_norm:
+            _ext_rope(q[..., -rd:], self._rope_type(), position, positions = positions)
+            ext.rope(
+                kv, kv, None, None,
+                self._rope_type(), position, positions, None,
+                int(RopeStyle.GPTJ), 1.0, self.kv_norm_w, None,
+                self.rms_norm_eps, 0.0, 0.0, 0, 1, self.head_dim - rd,
+            )
+            return q_res, q, kv.view(bsz, seq, self.head_dim)
         ext.rope(
             q, q, kv, kv,
-            self._rope_type(), position, None, None,
+            self._rope_type(), position, positions, None,
             int(RopeStyle.GPTJ), 1.0, self.q_ones, self.kv_norm_w,
             self.rms_norm_eps, 0.0, 0.0, 0, 1, self.head_dim - rd,
         )
@@ -933,7 +1034,8 @@ class DSV4Attention(Module):
         widest). Mirrors the BC_DSV4Attention fan. A second fan pairs q_b with idx_wq_b
         (both consume q_res) for the top-k regime."""
         self.x_fan_ready = True
-        if os.environ.get("EXL3_DSV4_NO_XFAN", "0") != "0":
+        # The fan's fused rope applies the q head norm; without one (V4.1) the plain projections run
+        if not self.q_head_norm or os.environ.get("EXL3_DSV4_NO_XFAN", "0") != "0":
             return
         device = torch.device(self.device)
 
@@ -1033,7 +1135,7 @@ class DSV4Attention(Module):
             self._build_woa_multi()
 
         use_mg = (
-            self.wo_a_multi is not None and bsz == 1 and seq <= 32
+            self.wo_a_multi is not None and bsz == 1 and seq <= 32 and not (self._lora_any and params.get("use_lora", True))
             and not any(k in params for k in ("capture", "quant_preserve", "ovr", "reconstruct"))
         )
         if use_mg:
@@ -1067,8 +1169,23 @@ class DSV4Attention(Module):
         return self.wo_b.forward(o, params, out_dtype = out_dtype or self.out_dtype)
 
 
+    def _lora_refresh(self):
+        # The DSV4 decode graphs and fused projection fans read trellis/bc weights directly and
+        # have no LoRA stage: fall back to the Linear.forward path while any projection carries
+        # a runtime LoRA (recomputed on lora_epoch)
+        self._lora_epoch = lora_epoch.value
+        projs = [self.q_a, self.q_b, self.wkv, *self.wo_a, self.wo_b,
+                 self.idx_wq_b, self.idx_wk, self.idx_weights]
+        if self.compressor is not None:
+            projs += [self.compressor.wkv, self.compressor.wgate]
+        if self.indexer is not None:
+            projs += [self.indexer.wkv, self.indexer.wgate]
+        self._lora_any = has_runtime_lora(*projs)
+
     @override
     def forward(self, x: torch.Tensor, params: dict, out_dtype: torch.dtype | None = None):
+        if self._lora_epoch != lora_epoch.value:
+            self._lora_refresh()
         if self.num_q_heads == 0:
             # Zero-width TP shard: contribute nothing, keep the collective aligned
             y = torch.zeros_like(x, dtype = out_dtype or self.out_dtype)
@@ -1107,8 +1224,8 @@ class DSV4Attention(Module):
         # Window rows come from the chunk itself (win_floor == q_pos0: no prior rows in nc)
         w = self.sliding_window
 
-        m = self.compress_rate if self.compressor is not None else 1
-        T = seq // m if self.compressor is not None else 0
+        m = self.compress_rate if self.kv_source is not None else 1
+        T = seq // m if self.kv_source is not None else 0
         hpg = self.num_q_heads // self.o_groups
         hd = self.head_dim
         D_c, D_r = hd - self.rope_head_dim, self.rope_head_dim
@@ -1133,7 +1250,20 @@ class DSV4Attention(Module):
         for b in range(bsz):
             indices = None
             k_len = 0
-            if self.compressor is not None:
+            # What a pool owner computed for this row, for the layers sharing it (V4.1): the pool, the
+            # top-k selection of the latest index source and the candidate blocks
+            sh = params.setdefault("dsv4_shared", {}).setdefault(b, {})
+            if "quant_preserve" in params:
+                params["quant_preserve"]["dsv4_shared"] = params["dsv4_shared"]
+            if self.idx_wk is not None:
+                # Latent-keyed indexer: compress into a staging row set unrotated, derive the index
+                # keys, rotate both into place
+                stage = torch.empty((cap, hd), dtype = torch.half, device = device)
+                self.compressor.forward_fused(x[b:b + 1], params, ring_kv, ring_gate, None, stage, None, 0)
+                pool_idx = self._indexer_keys(stage[:T], params, 0) if T else None
+                pool_c, pool_r = stage[:, :D_c].contiguous(), stage[:, D_c:].contiguous()
+                sh["pool"] = pool_c, pool_r, pool_idx, bt
+            elif self.compressor is not None:
                 # Window positions count from 0 in the stateless path (fwp = 0), matching
                 # the HF cache = None reference; causal bounds use the absolute positions
                 self.compressor.forward_fused(
@@ -1145,9 +1275,19 @@ class DSV4Attention(Module):
                     iring_gate = g_tensor_cache.get(device, iring_kv.shape, torch.half, "dsv4_nc_iring_gate")
                     iovl = g_tensor_cache.get(device, (1, 2, m, idx_hd), torch.float, "dsv4_nc_iovl")
                     self.indexer.forward_fused(x[b:b + 1], params, iring_kv, iring_gate, iovl, pool_idx, None, 0)
-                    if T > self.index_topk:
-                        indices, k_len = self._indexer_topk(
-                            x[b:b + 1], params, q_res[b:b + 1], pool_idx[:T], T, position)
+            elif self.kv_source is not None:
+                if sh["pool"][0].device != device:
+                    # Preserved from the owner's conversion pass (see quant_preserve above); at inference the
+                    # readers load on the owner's device
+                    sh["pool"] = tuple(None if t is None else to_device(t, device) for t in sh["pool"])
+                pool_c, pool_r, pool_idx, bt = sh["pool"]
+            if self.indexer_mode is not None and T > self.index_topk:
+                if self.indexer_mode == "full":
+                    sh["topk"] = self._indexer_topk(
+                        x[b:b + 1], params, q_res[b:b + 1], pool_idx[:T], T, position, shared = sh)
+                elif sh["topk"][0].device != device:
+                    sh["topk"] = to_device(sh["topk"][0], device), sh["topk"][1]
+                indices, k_len = sh["topk"]
 
             out = dsa_attn(
                 q[b].half().contiguous(), pool_c, pool_r, bt, sinks = self.sinks,
@@ -1162,6 +1302,18 @@ class DSV4Attention(Module):
         return torch.cat(outs, dim = 0) if bsz > 1 else outs[0]
 
 
+    def _indexer_keys(self, lat, params, e0):
+        """V4.1 index keys for pooled latents lat (n, head_dim) at entries e0..: wk + k_norm on the
+        unrotated latent, then both the keys and the latent rows (in place) take the compress rope
+        at their entry positions"""
+        n = lat.shape[0]
+        k = self.idx_k_norm.forward(self.idx_wk.forward(lat.unsqueeze(0), params), params, out_dtype = torch.half)
+        pos = ((torch.arange(n, dtype = torch.int, device = lat.device) + e0) * self.compress_rate).unsqueeze(0)
+        for t in (k, lat):
+            _ext_rope(t.view(1, n, 1, -1)[..., -self.rope_head_dim:], self.inv_freq_compress, position_ids = pos)
+        return k[0]
+
+
     def _indexer_topk(
         self,
         x,
@@ -1173,6 +1325,7 @@ class DSV4Attention(Module):
         q_idx_pre = None,
         block_table = None,
         epp = 0,
+        shared = None,
     ):
         """Lightning-indexer scoring + top-k selection over the indexer key pool (ec valid
         rows). The indexer query rope uses the compress table at the query positions == this
@@ -1186,13 +1339,85 @@ class DSV4Attention(Module):
             q_idx = self.idx_wq_b.forward(q_res, params).view(1, seq, self.index_n_heads, self.index_head_dim).contiguous()
         _ext_rope(q_idx[..., -self.rope_head_dim:], self.inv_freq_compress, position = pos0)
         wts = self.idx_weights.forward(x, params)
-        scores = dsa_indexer_scores(q_idx[0], wts[0], idx_pool, pos0, self.compress_rate, ec,
-                                    block_table = block_table, epp = epp)
+        # Two-level selection (V4.1): the candidate source keeps its best candidate_topk_blocks blocks
+        # of entries per query (the block holding the query's newest entry pinned in), and later index
+        # sources select inside them. True in the mask = dropped block
+        bs = self.candidate_block_size
+        mode = self.candidate_mode if ec > self.candidate_topk_blocks * bs else None
+        if mode == "source":
+            shared["cand"] = torch.ones((seq, ec // bs + 1), dtype = torch.bool, device = x.device)
+        elif mode == "use":
+            # Preserved from the source layer's conversion pass; a resumed job holds it on the host
+            shared["cand"] = to_device(shared["cand"], x.device)
         k = min(self.index_topk, ec)
         K_pad = -(-k // 32) * 32
         indices = torch.empty((seq, K_pad), dtype = torch.int32, device = x.device)
-        ext.dsa_topk(scores, indices, k, None, 0)
+
+        def slab(r0, r1):
+            sel, ninf = indices[r0:r1], -float("inf")
+            if mode == "use":
+                # A row selects inside its candidate blocks: score only the blocks any row of the slab
+                # kept, then map the selection back to pool entry ids
+                drop = shared["cand"][r0:r1]
+                ent = ((~drop).any(dim = 0).nonzero() * bs + torch.arange(bs, device = x.device)).flatten()
+                ent = ent[ent < ec]
+                rows = ent if block_table is None else block_table.reshape(-1)[ent // epp].long() * epp + ent % epp
+                scores = dsa_indexer_scores(q_idx[0, r0:r1], wts[0, r0:r1], idx_pool[rows], ent.numel() * self.compress_rate,
+                                            self.compress_rate, ent.numel())
+                vis = (pos0 + 1 + torch.arange(r0, r1, device = x.device)) // self.compress_rate
+                scores.masked_fill_(drop[:, ent // bs], ninf)
+                scores.masked_fill_(ent >= vis[:, None], ninf)
+                ext.dsa_topk(scores, sel, min(k, ent.numel()), None, 0)
+                sel.copy_(torch.where(sel < 0, sel, ent.int()[sel.clamp(min = 0)]))
+                return
+            scores = dsa_indexer_scores(q_idx[0, r0:r1], wts[0, r0:r1], idx_pool, pos0 + r0, self.compress_rate, ec,
+                                        block_table = block_table, epp = epp)
+            if mode == "source":
+                nf = ec // bs
+                full, tail = scores[:, :nf * bs].unflatten(1, (nf, bs)), scores[:, nf * bs:]
+                tail_max = F.pad(tail, (0, bs), value = ninf).amax(dim = -1, keepdim = True)
+                blk = torch.cat((full.amax(dim = -1), tail_max), dim = 1)
+                last = ((pos0 + 1 + torch.arange(r0, r1, device = x.device)) // self.compress_rate - 1).clamp_(min = 0)
+                top = blk.scatter_(1, last.unsqueeze(1) // bs, float("inf")).topk(self.candidate_topk_blocks, dim = 1)
+                # unreachable blocks (score -inf) stay dropped
+                shared["cand"][r0:r1].scatter_(1, top.indices, top.values == ninf)
+            ext.dsa_topk(scores, sel, k, None, 0)
+
+        # Row slabs bound the transient score matrix (selection is per row); the last slab absorbs
+        # the tail so no slab is left with the few rows that would take the decode kernels
+        cuts = list(range(0, max(seq - 16, 1), self.SCORE_SLAB))
+        for r0, r1 in zip(cuts, cuts[1:] + [seq]):
+            slab(r0, r1)
         return indices, k
+
+
+    def autosplit_extra_measure(self, params):
+        """Indexer score matrix at maximum context, which the (1, chunk)-at-context-0 measuring
+        forward does not reach: allocated (and dropped) here for the device budget"""
+        if os.environ.get("EXL3_AUTOSPLIT_WORSTCASE", "1") == "0":
+            return
+        cache = params.get("cache")
+        if cache is None or self.device is None or self.indexer_mode != "full":
+            return
+        rows = params["batch_shape"][1]
+        q_rows = min(rows, _dsv4_sub_chunk) if _dsv4_sub_chunk > 0 else rows
+        ec = cache.layers[self.kv_source, params.get("layer_instance") or 0].capacity
+        if ec <= self.index_topk:
+            return   # cache too small to ever reach the top-k regime
+        slab = min(q_rows, self.SCORE_SLAB + 16)
+        n = slab * max(128, 1 << (ec - 1).bit_length())
+        # Attention and indexer queries, live while it is scored
+        n += q_rows * (self.num_q_heads * self.head_dim + self.index_n_heads * self.index_head_dim)
+        bs = self.candidate_block_size
+        if self.candidate_mode == "source" and ec > self.candidate_topk_blocks * bs:
+            # Block maxima of a slab, live twice while the tail block is appended, and the candidate mask
+            n += 2 * slab * (ec // bs + 1) + rows * (ec // bs + 1) // 2
+        elif self.candidate_mode == "use" and ec > self.candidate_topk_blocks * bs:
+            # Candidate mask, one byte per block, when its source is on another device; then, per slab,
+            # the keys of the candidate entries, the mask over them and their ids
+            n += rows * (ec // bs + 1) // 2 + ec * (self.index_head_dim + slab // 2 + 8)
+        t = torch.empty((n,), dtype = torch.half, device = self.device)
+        del t
 
 
     def _forward_cached(self, x, params, out_dtype):
@@ -1206,11 +1431,12 @@ class DSV4Attention(Module):
         assert len(rsg) >= bsz
         layer_instance = (self.layer_idx, params.get("layer_instance", 0))
         kl = bt = None
-        if self.compressor is not None:
+        if self.kv_source is not None:
             # In TP workers rs.cache is an opaque id; resolve to this rank's replicated
-            # pool layer before anything dereferences it
-            kl = self.tp_cache_lookup[rsg[0].cache] if self.tp_mode \
-                else rsg[0].cache.layers[layer_instance]
+            # pool layer before anything dereferences it (a V4.1 reader's pool is its owner's)
+            owner = self.kv_owner if self.kv_owner is not None else self
+            kl = owner.tp_cache_lookup[rsg[0].cache] if self.tp_mode \
+                else rsg[0].cache.layers[(self.kv_source, layer_instance[1])]
             if "block_table" in params:
                 bt = get_for_device(params, "block_table", self.device)
             else:
@@ -1228,7 +1454,7 @@ class DSV4Attention(Module):
             return self._forward_cached_one(
                 x, params, rsg[0], self._get_rsl(rsg[0], layer_instance), out_dtype,
                 kl = kl, bt_row = bt[:1] if bt is not None else None)
-        if not dsv4_batch_eager:
+        if not dsv4_batch_eager or not self.q_head_norm:
             # Per-job loop: each job dispatches into its per-slot whole-step graph (or the
             # eager core). Measured faster than the batched-eager path below at bsz 2-8 --
             # graph replays beat batched GEMVs + per-job eager cores. The batched path is
@@ -1313,7 +1539,7 @@ class DSV4Attention(Module):
         # owner's (6, MAX_B) array and block-table static, the input pointer is the only
         # patched parameter. Declines (no fan / non-exl3 projections) fall through to the
         # eager batched body below
-        if dsv4_batch_graph and B <= 8 and S <= 16 and R <= 32:
+        if dsv4_batch_graph and B <= 8 and S <= 16 and R <= 32 and not (self._lora_any and params.get("use_lora", True)):
             if not hasattr(self, "_bc_dsa_batch"):
                 self._bc_dsa_batch = {}
             bcd = self._bc_dsa_batch.get(id(rsl))
@@ -1404,8 +1630,11 @@ class DSV4Attention(Module):
                     qi[..., -self.rope_head_dim:], qi[..., -self.rope_head_dim:],
                     None, None, self.inv_freq_compress, 0, a_pos, None,
                     int(RopeStyle.GPTJ), 1.0, None, None, 1e-6, 0.0, 0.0, 0, 1, 0)
-                wts = g_tensor_cache.get(device, (R, Hi), torch.half, "dsv4_b_wts")
-                self.idx_weights.inner.bc.run(x.view(R, -1), wts)
+                if self._lora_any and params.get("use_lora", True):
+                    wts = self.idx_weights.forward(x.view(1, R, -1), params, out_dtype = torch.half).view(R, Hi)
+                else:
+                    wts = g_tensor_cache.get(device, (R, Hi), torch.half, "dsv4_b_wts")
+                    self.idx_weights.inner.bc.run(x.view(R, -1), wts)
                 # The score stride and the tile alignment both follow the kv tile, which the
                 # ladder may shrink on small-smem devices (smem.py)
                 from .attention_fn.smem import pick_config, shared_bytes, halving_ladder
@@ -1486,7 +1715,8 @@ class DSV4Attention(Module):
         comp_kv = comp_gate = idx_kv = idx_gate = q_idx = None
         need_q_idx = self.indexer is not None
 
-        if self.x_fan is not None and rows <= 32:
+        lora_any = self._lora_any and params.get("use_lora", True)
+        if self.x_fan is not None and rows <= 32 and not lora_any:
             f = self.x_fan
             shapes = [(self.q_a.out_features,), (self.head_dim,)]
             if self.compressor is not None:
@@ -1523,7 +1753,7 @@ class DSV4Attention(Module):
                 idx_kv = self.indexer.wkv.forward(xf, params)[0]
                 idx_gate = self.indexer.wgate.forward(xf, params)[0]
 
-        if need_q_idx and self.q_fan is not None and rows <= 32:
+        if need_q_idx and self.q_fan is not None and rows <= 32 and not lora_any:
             f2 = self.q_fan
             o2, cptr2, ahad2 = self._fan_outs(f2, "q", rows, [
                 (self.num_q_heads * self.head_dim,),
@@ -1535,7 +1765,7 @@ class DSV4Attention(Module):
                 f2["n"], cptr2)
             q = o2[0]
             q_idx = o2[1].view(1, rows, -1)
-        elif self.qb_multi is not None and rows <= 32:
+        elif self.qb_multi is not None and rows <= 32 and not lora_any:
             q = self._mgemm1(self.qb_multi, q_res, torch.half, "dsv4_qb1_ah")
             # qb_multi stands in when q_b and idx_wq_b can't share a fan, so the indexer query
             # still needs its own projection
@@ -1577,9 +1807,13 @@ class DSV4Attention(Module):
         _, seq, _ = x.shape
 
         # Whole-step graph path (EXL3_BC_DSA=1); not used when the batched path already
-        # projected this job's rows (pre)
-        if pre is None and \
-                bc_dsa_enable and seq <= 16 and x.dtype == torch.half and x.is_contiguous():
+        # projected this job's rows (pre). The graph knows a layer's own pool, ring and indexer
+        # (it takes a layer without the per-head q norm): V4.1's pool readers, the owners whose
+        # index keys come from idx_wk, the shared top-k and the candidate blocks are not in it
+        if pre is None and bc_dsa_enable and seq <= 16 and x.dtype == torch.half and x.is_contiguous() \
+                and not (self._lora_any and params.get("use_lora", True)) \
+                and (self.kv_source is None or (self.kv_source == self.layer_idx and self.idx_wk is None)) \
+                and self.candidate_mode is None:
             if not hasattr(self, "_bc_dsa"):
                 self._bc_dsa = {}
             key = (id(rsl), rs.slot)
@@ -1593,17 +1827,141 @@ class DSV4Attention(Module):
                     # y is a shared static, overwritten by the next slot's replay; batch
                     # rows are assembled only after all slots have run
                     return y.clone() if copy_static else y
+
+        # Subdivide long cached causal prefill chunks into bounded blocks, maintaining local
+        # ring cursors (pos0, window_beg) across sub-chunks so rs is never mutated mid-layer
+        # and every layer produces the exact same cumulative rs.wshift.
+        sub = _dsv4_sub_chunk
+        if (
+            pre is None and not return_o and
+            sub > 0 and seq > sub and seq > 1 and
+            not params.get("nc_chunk", False) and
+            not any(k in params for k in ("capture", "capture_sens", "quant_preserve"))
+        ):
+            device = x.device
+            slot = rs.slot
+            orig_pos = rs.position
+            orig_wbeg = rs.window_beg
+            cur_pos = orig_pos
+            cur_wbeg = orig_wbeg
+
+            m = self.compress_rate if self.kv_source is not None else 1
+            ec_total = (orig_pos + seq) // m if self.kv_source is not None else 0
+            full_topk_regime = self.indexer_mode is not None and ec_total > self.index_topk
+            bs = self.candidate_block_size
+            sh_parent = params.setdefault("dsv4_shared", {}).setdefault(slot, {}) if full_topk_regime else None
+
+            full_topk = None
+            k_full = 0
+            full_cand = None
+            parent_topk = None
+            parent_klen = 0
+            parent_cand = None
+            if full_topk_regime:
+                if self.indexer_mode == "full":
+                    k_full = min(self.index_topk, ec_total)
+                    k_pad = -(-k_full // 32) * 32
+                    full_topk = torch.full((seq, k_pad), -1, dtype = torch.int32, device = device)
+                    if self.candidate_mode == "source" and ec_total > self.candidate_topk_blocks * bs:
+                        full_cand = torch.ones((seq, ec_total // bs + 1), dtype = torch.bool, device = device)
+                    if self.candidate_mode == "use" and "cand" in sh_parent:
+                        parent_cand = to_device(sh_parent["cand"], device)
+                else:
+                    parent_topk, parent_klen = sh_parent["topk"]
+
+            out = None
+            for t0 in range(0, seq, sub):
+                t1 = min(t0 + sub, seq)
+                dt = t1 - t0
+                x_sub = x[:, t0:t1]
+                if not x_sub.is_contiguous():
+                    x_sub = x_sub.contiguous()
+                ec_sub = (cur_pos + dt) // m if self.kv_source is not None else 0
+                sh_sub = None
+                if full_topk_regime:
+                    sh_sub = {}
+                    if self.indexer_mode == "shared":
+                        if ec_sub > self.index_topk:
+                            sh_sub["topk"] = (parent_topk[t0:t1].contiguous(), parent_klen)
+                    elif parent_cand is not None and ec_sub > self.candidate_topk_blocks * bs:
+                        sh_sub["cand"] = parent_cand[t0:t1, : ec_sub // bs + 1].contiguous()
+
+                y_sub, sub_wshift = self._forward_cached_one_chunk(
+                    x_sub, params, rs, rsl, out_dtype,
+                    pre = None, return_o = False, kl = kl, bt_row = bt_row,
+                    pos0 = cur_pos, ring_beg = cur_wbeg, shared_override = sh_sub,
+                )
+                if out is None:
+                    out = torch.empty((1, seq, y_sub.shape[-1]), dtype = y_sub.dtype, device = y_sub.device)
+                out[:, t0:t1].copy_(y_sub)
+                del y_sub
+
+                if full_topk_regime and self.indexer_mode == "full":
+                    if "topk" in sh_sub:
+                        idx_sub = sh_sub["topk"][0]
+                        full_topk[t0:t1, : idx_sub.shape[1]].copy_(idx_sub)
+                    else:
+                        # Early sub-chunk ran in dense-pool mode while the full chunk is sparse;
+                        # synthesize the exact causal visible prefix for any shared-indexer reader
+                        vis = (cur_pos + 1 + torch.arange(dt, device = device)) // m
+                        cols = torch.arange(full_topk.shape[1], dtype = torch.int32, device = device)
+                        full_topk[t0:t1] = torch.where(
+                            cols.unsqueeze(0) < vis.clamp(max = ec_sub).unsqueeze(1),
+                            cols.unsqueeze(0), full_topk.new_full((), -1),
+                        )
+                    if full_cand is not None:
+                        if "cand" in sh_sub:
+                            c_sub = sh_sub["cand"]
+                            full_cand[t0:t1, : c_sub.shape[1]].copy_(c_sub)
+                        else:
+                            full_cand[t0:t1, : ec_sub // bs + 1].fill_(False)
+
+                cur_pos += dt
+                cur_wbeg += sub_wshift
+
+            rs.wshift = cur_wbeg - orig_wbeg
+            if full_topk_regime and self.indexer_mode == "full":
+                sh_parent["topk"] = (full_topk, k_full)
+                if full_cand is not None:
+                    sh_parent["cand"] = full_cand
+            return out
+
+        y, wshift = self._forward_cached_one_chunk(
+            x, params, rs, rsl, out_dtype,
+            pre = pre, return_o = return_o, kl = kl, bt_row = bt_row,
+            pos0 = rs.position, ring_beg = rs.window_beg, shared_override = None,
+        )
+        if wshift is not None:
+            rs.wshift = wshift
+        return y
+
+
+    def _forward_cached_one_chunk(
+        self,
+        x,
+        params,
+        rs,
+        rsl,
+        out_dtype,
+        pre = None,
+        return_o = False,
+        kl = None,
+        bt_row = None,
+        pos0: int = 0,
+        ring_beg: int = 0,
+        shared_override: dict | None = None,
+    ):
+        _, seq, _ = x.shape
         device = x.device
-        pos0 = rs.position
         slot = rs.slot
 
         if not self.x_fan_ready:
             self._build_x_fan()
 
         converting = any(k in params for k in ("capture", "quant_preserve", "ovr", "reconstruct"))
-        use_fan = self.x_fan is not None and seq <= 32 and not converting
-        ec = (pos0 + seq) // self.compress_rate if self.compressor is not None else 0
-        topk_regime = self.indexer is not None and ec > self.index_topk
+        use_fan = self.x_fan is not None and seq <= 32 and not converting and not (self._lora_any and params.get("use_lora", True))
+        ec = (pos0 + seq) // self.compress_rate if self.kv_source is not None else 0
+        topk_regime = self.indexer_mode is not None and ec > self.index_topk
         q_idx_pre = None
         fouts = None
         if pre is not None:
@@ -1676,10 +2034,9 @@ class DSV4Attention(Module):
         # positions, so no temp/index tensors are built. The ring itself is updated AFTER
         # attention: the shift/rebase branches move rows the kernel reads in place
         w = self.sliding_window
-        n_prev = min(w - 1, pos0 - rs.window_beg, pos0)
+        n_prev = min(w - 1, pos0 - ring_beg, pos0)
         win_floor = pos0 - n_prev
         ring = rsl.ring[slot]
-        ring_beg = rs.window_beg
 
         indices = None
         k_len = 0
@@ -1698,9 +2055,10 @@ class DSV4Attention(Module):
             # state updated. With the fan the projections are already done: feed the
             # compress kernels directly
             pool_r_flat = kl.pool_r.view(-1, kl.D_r)
-            if kl.quant:
+            if kl.quant or self.idx_wk is not None:
                 # Packed pool: compress into transient staging rows (this step's entries),
-                # then quantize + scatter through the block table
+                # then quantize + scatter through the block table. The latent-keyed indexer
+                # stages too: its keys come from the unrotated rows (see _indexer_keys)
                 stage = g_tensor_cache.get(device, (seq // m + 1, self.head_dim), torch.half, "dsv4_stage")
                 dest_a, dest_b, dbt, depp, rel = stage, None, None, 0, True
             else:
@@ -1729,25 +2087,42 @@ class DSV4Attention(Module):
                         x, params, rsl.idx_buf_kv[slot], rsl.idx_buf_gate[slot],
                         rsl.idx_ovl[slot], kl.pool_idx.view(-1, kl.D_i), None, pos0,
                         bt_row, epp)
+            if self.idx_wk is not None and ec > pos0 // m:
+                e0 = pos0 // m
+                rows = torch.arange(e0, ec, device = device)
+                rows = bt_row[0, rows // epp].long() * epp + rows % epp
+                kl.pool_idx.view(-1, kl.D_i)[rows] = self._indexer_keys(stage[:ec - e0], params, e0)
+                if not kl.quant:
+                    kl.pool_c.view(-1, kl.D_c)[rows] = stage[:ec - e0, :kl.D_c]
+                    pool_r_flat[rows] = stage[:ec - e0, kl.D_c:]
             if kl.quant:
                 ext.dsv4_pool_quant_scatter(
                     stage, kl.pool_c_view(), kl.pool_s.view(-1, kl.G), pool_r_flat,
                     bt_row, pos0, None, m, seq, epp)
             pool_len = ec
+        elif self.kv_source is not None:
+            assert kl.pool_r.device == device, f"{self.key}: shared pool on another device"
+            dense_m, epp, pool_len = self.compress_rate, kl.epp, ec
 
-            # Selection is only non-trivial once the pool exceeds index_topk: below that,
-            # top-k keeps every entry under the causal bound, which is exactly DENSE_POOL
-            # mode. Indexer scoring chain is skipped (key pool is still maintained for later)
-            if topk_regime:
-                indices, k_len = self._indexer_topk(
+        # Selection is only non-trivial once the pool exceeds index_topk: below that,
+        # top-k keeps every entry under the causal bound, which is exactly DENSE_POOL
+        # mode. Indexer scoring chain is skipped (key pool is still maintained for later).
+        # Index sources publish their selection per slot for the layers sharing it (V4.1)
+        if topk_regime:
+            sh = shared_override if shared_override is not None else params.setdefault("dsv4_shared", {}).setdefault(slot, {})
+            if self.indexer_mode == "full":
+                sh["topk"] = self._indexer_topk(
                     x, params, q_res, kl.pool_idx.view(-1, kl.D_i), ec, pos0, q_idx_pre,
-                    block_table = bt_row, epp = epp)
+                    block_table = bt_row, epp = epp, shared = sh)
+            indices, k_len = sh["topk"]
 
         qc = None
-        if self.compressor is not None:
+        stage_host = False
+        if self.kv_source is not None:
             pool_c, pool_r = kl.pool_c_view(), kl.pool_r
             qc = kl.qc()
             bt = bt_row
+            stage_host = bool(getattr(kl, "sysmem", False))
         else:
             pool_c = x.new_empty((1, self.head_dim - self.rope_head_dim), dtype = torch.half)
             pool_r = x.new_empty((1, self.rope_head_dim), dtype = torch.half)
@@ -1763,7 +2138,7 @@ class DSV4Attention(Module):
             indices = indices, k_len = k_len, pool_len = pool_len, q_pos0 = pos0,
             compress_rate = dense_m, scale = self.sm_scale,
             derot_inv_freq = self._rope_type_neg(), groups = self.o_groups, group_major = True,
-            page_size = epp, qc = qc,
+            page_size = epp, qc = qc, stage_host = stage_host,
             out = torch.empty((self.o_groups, seq, hpg * self.head_dim), dtype = torch.half, device = device),
             # Image chunk (vision): bidirectional over the chunk, own window into history
             nc_chunk = bool(params.get("nc_chunk", False)),
@@ -1775,15 +2150,16 @@ class DSV4Attention(Module):
         # fits; SWA-style page shift for small appends near the ring end; a window rebase
         # for chunks that overflow the ring outright. All layers compute the same wshift
         # for the same forward, so setting it is idempotent
-        offset = pos0 - rs.window_beg
+        offset = pos0 - ring_beg
         pos_end = pos0 + seq
+        wshift = 0
         if offset + seq <= rsl.ring_rows:
             ring[offset : offset + seq].copy_(kv[0])
         elif seq < PAGE_SIZE:
             need = offset + seq - rsl.ring_rows
             shift = -(-need // PAGE_SIZE) * PAGE_SIZE
             ring[:rsl.ring_rows - shift].copy_(ring[shift:].clone())
-            rs.wshift = shift
+            wshift = shift
             ring[offset - shift : offset - shift + seq].copy_(kv[0])
         else:
             new_beg = max(pos_end - (w - 1), 0) // PAGE_SIZE * PAGE_SIZE
@@ -1795,9 +2171,9 @@ class DSV4Attention(Module):
                 src0 = pos0 - n_from_ring - ring_beg
                 ring[:n_from_ring].copy_(ring[src0 : src0 + n_from_ring].clone())
             ring[n_from_ring : n_keep].copy_(kv[0, seq - n_from_kv:])
-            rs.wshift = new_beg - rs.window_beg
+            wshift = new_beg - ring_beg
 
         if return_o:
-            return out
-        return self._project_o_grouped(out.unsqueeze(1), params, out_dtype)
+            return out, wshift
+        return self._project_o_grouped(out.unsqueeze(1), params, out_dtype), wshift
 

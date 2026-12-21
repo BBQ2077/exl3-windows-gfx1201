@@ -32,15 +32,26 @@ class Timer:
         self.interval = self.end_time - self.start_time
 
 
+_has_primary_context = getattr(torch._C, "_cuda_hasPrimaryContext", None)
+
+
 def cuda_sync_active():
     """
     Calling torch.cuda.synchronize() will create a CUDA context on CUDA:0 even if that device is not being used.
-    This function synchronizes only devices actively used by Torch in the current process.
+    This function synchronizes only devices actively used by Torch in the current process: those holding a
+    primary context, which is exactly the set that can have work in flight, and which a model load extends and
+    nothing in-process ever shrinks, so no cached device set is needed. The query (cuDevicePrimaryCtxGetState)
+    creates no context and is orders of magnitude cheaper than the allocator statistics behind
+    memory_allocated, which build a full stats dict per device.
     """
-    for device_id in range(torch.cuda.device_count()):
-        device = torch.device(f'cuda:{device_id}')
-        if torch.cuda.memory_allocated(device) > 0:
-            torch.cuda.synchronize(device)
+    if _has_primary_context is not None:
+        for device_id in range(torch.cuda.device_count()):
+            if _has_primary_context(device_id):
+                torch.cuda.synchronize(device_id)
+    else:
+        for device_id in range(torch.cuda.device_count()):
+            if torch.cuda.memory_allocated(device_id) > 0:
+                torch.cuda.synchronize(device_id)
 
 
 def next_power_of_2(x):
@@ -158,7 +169,7 @@ def set_process_priority_and_affinity():
         p.nice(psutil.ABOVE_NORMAL_PRIORITY_CLASS if os.name == "nt" else -5)
     except PermissionError:
         pass
-    except Exception as e:
+    except Exception:
         pass
 
     # Pin to a core
@@ -167,7 +178,7 @@ def set_process_priority_and_affinity():
         p.cpu_affinity([0])  # pick an isolated/quiet core if possible
     except AttributeError:
         pass
-    except Exception as e:
+    except Exception:
         pass
 
 
@@ -255,27 +266,33 @@ def prepend_hf_chat_context(tokenizer, tokens: torch.Tensor, mode: str = "genera
     for structured-format models (gpt-oss harmony expects "<|channel|>" next with near
     certainty). mode "assistant": renders an unterminated empty assistant message instead
     (continue_final_message), so the appended text lands at message-content position (gpt-oss:
-    "...assistant<|channel|>final<|message|>"); equivalent to "generation" for plain templates.
+    "...assistant<|channel|>final<|message|>"); equivalent to "generation" for plain templates,
+    and what "generation" falls back to when the template has no generation prompt.
     """
     messages = [
         {"role": "system", "content": ""},
         {"role": "user", "content": prompt},
     ]
-    if mode == "assistant":
-        prefix = tokenizer.hf_chat_template(
+
+    def render(msgs, **kwargs):
+        return tokenizer.hf_chat_template(msgs, add_special_tokens = True, return_tensors = "pt", **kwargs)
+
+    def assistant():
+        return render(
             messages + [{"role": "assistant", "content": ""}],
-            add_special_tokens = True,
             add_generation_prompt = False,
             continue_final_message = True,
-            return_tensors = "pt"
         )
+
+    if mode == "assistant":
+        prefix = assistant()
     else:
-        prefix = tokenizer.hf_chat_template(
-            messages,
-            add_special_tokens = True,
-            add_generation_prompt = True,
-            return_tensors = "pt"
-        )
+        prefix = render(messages, add_generation_prompt = True)
+        # A template without a generation prompt (the model opens its own message) would leave the text
+        # right behind the user's turn, where a message header belongs: take the assistant form
+        bare = render(messages, add_generation_prompt = False)
+        if prefix.shape == bare.shape and torch.equal(prefix, bare):
+            prefix = assistant()
     prefix = prefix.repeat(tokens.shape[0], 1)
     tokens = torch.cat((prefix, tokens), dim = -1)
     return tokens

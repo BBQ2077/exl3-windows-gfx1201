@@ -143,7 +143,24 @@ void cuda_causal_conv1d_update
     at::Tensor& out,
     bool activation,
     bool history,
-    bool incremental = false
+    bool incremental = false,
+    const c10::optional<at::Tensor>& dyn = c10::nullopt,   // (bsz, seqlen, groups, K) fp32 per-token tap offsets
+    bool token_major = false,                              // x is (bsz, seqlen, dim)
+    int state_offset = 0                                   // first channel of this convolution in conv_state
+);
+
+// Settled step of the fp16-state form (token-major, no history) with its result folded into a residual stack
+// in the same pass: stack[.., 0, :] += conv(x), or with push_slot >= 0 slot 0 moves to push_slot first and
+// starts over from conv(x). Any sequence length; x and stack must not overlap
+void causal_conv1d_into_stack
+(
+    const at::Tensor& x,                                   // (bsz, seqlen, dim) fp16 or fp32
+    at::Tensor& conv_state,                                // (num_slots, state_dim, state_size) fp16
+    const c10::optional<at::Tensor>& slots,                // (bsz) int or none (identity)
+    const at::Tensor& weight,                              // (dim, K) fp32
+    at::Tensor& stack,                                     // (bsz, seqlen, slots, dim) fp32
+    int push_slot,
+    int state_offset = 0
 );
 
 void cuda_causal_conv1d_update_gr
@@ -157,7 +174,10 @@ void cuda_causal_conv1d_update_gr
     bool activation,
     bool history,
     Graph* graph,
-    bool incremental = false
+    bool incremental = false,
+    const c10::optional<at::Tensor>& dyn = c10::nullopt,
+    bool token_major = false,
+    int state_offset = 0
 );
 
 // Split-projection (Qwen3.5) helper: cast/transpose qkv to bf16 mixed_qkv and compute beta/g from
@@ -191,6 +211,117 @@ void gdn_ba_gemv_gr
     const at::Tensor& w_t,          // [n, k] half
     const c10::optional<at::Tensor>& bias,  // [n] half
     at::Tensor& y,                  // [.., n] float
+    Graph* graph
+);
+
+// Fused fp16 b/a GEMV + gate op: computes beta = bf16(sigmoid(b) * beta_scale) and
+// g = -softplus(a + dt_bias) * exp(a_log) directly from x and the packed [(P+1)*H, k] ba weight,
+// eliminating the intermediate ba buffer and gated_delta_net_fused_op_3 launch.
+// For num_householder = P > 1 (Gated DeltaProduct), beta/g are expanded to [.., seqlen * P, H]
+// with g placed in step 0 (0.0 for steps 1..P-1) and optionally clamped at lower_bound.
+void gdn_ba_gate_gemv_gr
+(
+    const at::Tensor& x,                    // [.., k] half
+    const at::Tensor& w_t,                  // [(P+1)*H, k] half
+    const c10::optional<at::Tensor>& bias,  // [(P+1)*H] half
+    const at::Tensor& dt_bias,              // [H] bfloat16
+    const at::Tensor& a_log,                // [H] float or bfloat16
+    at::Tensor& beta,                       // out [.., H] or [B, S*P, H] bfloat16
+    at::Tensor& g,                          // out [.., H] or [B, S*P, H] float
+    const float beta_scale,
+    Graph* graph,
+    int num_householder = 1,
+    bool has_lower_bound = false,
+    float lower_bound = 0.0f
+);
+
+// Gated DeltaProduct (P >= 1) gate op from raw fp32 b [B, S, H*P] and a [B, S, H] (contiguous
+// or column slices of a packed ba tensor) into expanded beta [B, S*P, H] bf16 and g [B, S*P, H] fp32.
+void gdp_ba_gate_op_gr
+(
+    const at::Tensor& b,
+    const at::Tensor& a,
+    const at::Tensor& dt_bias,
+    const at::Tensor& a_log,
+    at::Tensor& beta,
+    at::Tensor& g,
+    int num_householder,
+    float beta_scale,
+    bool has_lower_bound,
+    float lower_bound,
+    Graph* graph
+);
+
+void gdp_ba_gate_op
+(
+    const at::Tensor& b,
+    const at::Tensor& a,
+    const at::Tensor& dt_bias,
+    const at::Tensor& a_log,
+    at::Tensor& beta,
+    at::Tensor& g,
+    int num_householder,
+    float beta_scale,
+    bool has_lower_bound,
+    float lower_bound
+);
+
+// Pack separate fp32 q [B, S, k_dim], k [B, S, k_dim*P], v [B, S, v_dim*P] into qkv [B, S, fdim_qkv]
+void gdp_pack_qkv_gr
+(
+    const at::Tensor& q,
+    const at::Tensor& k,
+    const at::Tensor& v,
+    at::Tensor& qkv,
+    Graph* graph
+);
+
+// Expand post-conv GDP tensor [B, S, k_dim*(1+P) + v_dim*P] bf16 into packed scan input
+// [B, S*P, 2*k_dim + v_dim] bf16 (q in step P-1, 0 elsewhere; k/v head-interleaved across P steps).
+void gdp_expand_conv_gr
+(
+    const at::Tensor& conv_raw,
+    at::Tensor& conv_out,
+    int num_k_heads,
+    int num_v_heads,
+    int k_head_dim,
+    int v_head_dim,
+    int num_householder,
+    Graph* graph
+);
+
+void gdp_expand_conv
+(
+    const at::Tensor& conv_raw,
+    at::Tensor& conv_out,
+    int num_k_heads,
+    int num_v_heads,
+    int k_head_dim,
+    int v_head_dim,
+    int num_householder
+);
+
+// Expand post-conv GDP tensor [B, S, k_dim*(1+P) + v_dim*P] bf16 directly into separate contiguous
+// q_exp [B, S*P, Nk, Hk], k_exp [B, S*P, Nk, Hk], v_exp [B, S*P, Nv, Hv] for chunked FLA prefill.
+void gdp_expand_qkv
+(
+    const at::Tensor& conv_raw,
+    at::Tensor& q_exp,
+    at::Tensor& k_exp,
+    at::Tensor& v_exp,
+    int num_k_heads,
+    int num_v_heads,
+    int k_head_dim,
+    int v_head_dim,
+    int num_householder
+);
+
+// Extract every P-th (last Householder) step from [B, S*P, Nv, Hv] into [B, S, Nv, Hv] bf16.
+void gdp_extract_last_step_gr
+(
+    const at::Tensor& core_attn_out_exp,
+    at::Tensor& core_attn_out,
+    int num_householder,
     Graph* graph
 );
 
@@ -263,6 +394,49 @@ struct ScanReplayJob
 };
 
 void batched_conv_rewind(std::vector<ConvRewindJob> const& jobs, int device_index);
+
+// Addresses and geometry of one layer's recurrent state and staged scan inputs (GDNLayerState), fixed
+// for the life of its buffers, from which rewind_recurrent_layers derives the jobs above
+struct RewindLayer
+{
+    int device_index;
+    uintptr_t conv;         // conv ring [slots, qkv_dim, conv_cols] bf16
+    int conv_cols;
+    int conv_k;
+    uintptr_t qkv;          // staged rows: [rows, qkv_dim] bf16
+    uintptr_t g;            // [rows, g_dim] fp32
+    uintptr_t beta;         // [rows, num_v_heads] bf16
+    int qkv_dim;
+    int g_dim;
+    uintptr_t state;        // pool [2 * slots, num_v_heads, k_head_dim, v_head_dim], fp32 or fp16
+    uintptr_t D;            // Mamba2 skip scales, else 0
+    int kind;
+    int num_k_heads;
+    int num_v_heads;
+    int k_head_dim;
+    int v_head_dim;
+    bool state_half;
+    int step_qkv_dim;       // staged scan row width (== qkv_dim for P=1, 2*nk*kd + nv*vd for P>1)
+    int steps_per_token;    // Householder steps P per token (1 for standard GDN/KDA/Mamba2)
+};
+
+// Rewind one sequence in every given layer after a speculative pass of last_history + 1 tokens, keeping
+// all but the last num_tokens: batched_conv_rewind per device, and unless the whole pass is kept,
+// batched_scan_replay from base_row into scratch_row per device and kernel geometry. (bsz, seqlen,
+// tstride) is the shape the staged rows were written in, spec_row the sequence's batch row in it
+void rewind_recurrent_layers
+(
+    std::vector<RewindLayer> const& layers,
+    int slot,
+    int last_history,
+    int num_tokens,
+    int spec_row,
+    int bsz,
+    int seqlen,
+    int tstride,
+    int base_row,
+    int scratch_row
+);
 
 // kind: 0 = gated delta rule, 1 = Mamba2, 2 = KDA (channelwise decay; requires 128x128 heads)
 void batched_scan_replay

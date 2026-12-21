@@ -7,6 +7,8 @@ import torch.nn.functional as F
 from .module import Module
 from .linear import Linear
 from .rmsnorm import RMSNorm
+from .layernorm import LayerNorm
+from ..constants import PAGE_SIZE
 from ..model.config import Config
 
 """
@@ -55,6 +57,7 @@ class QSAIndexer(Module):
         out_dtype: torch.dtype | None = None,
         qbits_key: str = "bits",
         submodules: dict | None = None,
+        select_hq_bits: int = 2
     ):
         super().__init__(config = config, key = key, qmap = None)
         assert kv_heads == 1, "QSAIndexer assumes a single raw key head"
@@ -83,6 +86,7 @@ class QSAIndexer(Module):
             qmap = qmap + ".input" if qmap is not None else None,
             out_dtype = torch.half,
             qbits_key = qbits_key,
+            select_hq_bits = select_hq_bits,
         ))
         self.q_layernorm = _sub("q_layernorm", lambda: RMSNorm(config, f"{key}.q_layernorm", rms_norm_eps, constant_bias = 1.0))
         self.k_layernorm = _sub("k_layernorm", lambda: RMSNorm(config, f"{key}.k_layernorm", rms_norm_eps, constant_bias = 1.0))
@@ -124,6 +128,13 @@ class QSAIndexer(Module):
     @override
     def optimizer_targets(self):
         return self.index_qk_proj.optimizer_targets()
+
+    @override
+    def unload(self):
+        super().unload()
+        # The selection weights are created lazily and owned by the indexer rather than g_tensor_cache, so
+        # release them with the module (layer streaming would otherwise keep one per unloaded layer)
+        self._sel_w = None
 
     @override
     def forward(self, x: torch.Tensor, params: dict, out_dtype: torch.dtype | None = None):
@@ -243,18 +254,29 @@ class QSAIndexer(Module):
     # comes from the host-side cache lengths: no per-layer H2D copy, no sync, and none of the
     # arange/where/cat elementwise chains of the torch references kept below for the tests
 
+    # Selection scores stay fp32 through the top-k, as the reference computes them: the scores
+    # around the block_topk-th are closer together than fp16 resolves, and rounding them turns
+    # the boundary into index-ordered ties
+    SCORE_DTYPE = torch.float
+
     # Rows per launch (also the expand kernel's fixed SEQ constexpr) and pools per score tile.
-    # Selection scores are computed tile by tile into a fixed SEL_SLAB x SEL_TILE fp16 slab
-    # (16 MiB, sharing the DSA indexer's backing) with a running top-k candidate set, so the
-    # workspace never scales with the context (a single rows x T buffer would be 128 MiB per
-    # slab at 256K). The slab stays wide: the scorer's pooled-key reuse is per row slab, so
-    # narrower slabs cost more than the extra top-k passes save
+    # Selection scores are computed tile by tile into a fixed SEL_SLAB x SEL_TILE slab with a
+    # running top-k candidate set, so the workspace never scales with the context (a single
+    # rows x T buffer would grow with every slab of a long prompt). The slab stays wide: the
+    # scorer's pooled-key reuse is per row slab, so narrower slabs cost more than the extra
+    # top-k passes save
     SEL_SLAB = 1024
     SEL_TILE = int(os.environ.get("EXL3_QSA_SCORE_TILE", 8192))
     # Row count up to which the plane-update workspaces come from g_tensor_cache (decode-class
     # calls: MTP verify, bsz > 1 fallbacks, where allocation latency matters); prefill chunks
     # allocate per call, the static cache being meant for small buffers only
     STATIC_ROWS = 32
+    # Quantized caches: VRAM budget, in tokens, of the fp16 K/V a union sparse prefill call dequantizes once
+    # (every page of the sequence within budget, else selected blocks in slabs of query rows). Set to 0 to
+    # keep online per-group dequantization with no transient fp16 K/V buffer.
+    DEQUANT_TOKENS = int(os.environ.get("EXL3_QSA_DEQUANT_TOKENS", 131072))
+    # Packed blocks of a slab pass through a buffer of this many tokens on their way to the fp16 planes
+    DEQUANT_PIECE_TOKENS = 16384
 
     @staticmethod
     def _workspace(rows: int, numel: int, dtype, tag: str, device):
@@ -272,12 +294,13 @@ class QSAIndexer(Module):
             w = self._sel_w = torch.ones((self.SEL_SLAB, self.n_heads), dtype = torch.half, device = device)
         return w[:rows]
 
-    def _select_rows(self, q_rows, pool_flat, pos0, T, out_rows, block_table = None, epp = 0):
+    def _select_rows(self, q_rows, pool_flat, pos0, T, out_rows, block_table = None, epp = 0, expand = True):
         """
         One sequence's selection for consecutive query rows starting at absolute position pos0:
         q_rows (R, H, dk) roped, pool_flat (rows, dk) pooled keys (contiguous, or the paged plane
-        with block_table/epp), T visible complete pools for the last row. Writes out_rows
-        (R, K_pad) int32: selected pools expanded to tokens plus each row's tail, -1 padded.
+        with block_table/epp), T visible complete pools for the last row. When expand=True, writes
+        out_rows (R, K_pad) int32 (selected pools expanded to tokens plus each row's tail, -1 padded);
+        when expand=False, writes selected pool ids directly into out_rows (R, kp) int32.
 
         Scores are computed per SEL_TILE pools into a fixed slab. Beyond one tile the per-tile
         top-k candidates are merged under dsa_topk's own total order (score desc, index asc), so
@@ -299,7 +322,7 @@ class QSAIndexer(Module):
         # Fixed score-row stride for every tile: it is a constexpr of the scoring kernel, so a
         # stride that followed the visible length recompiled it at every new 128-pool boundary
         s_stride = -(-t_tile // 128) * 128
-        s_backing = g_tensor_cache.get(dev, (self.SEL_SLAB * s_stride,), torch.half, "dsa_stile")
+        s_backing = g_tensor_cache.get(dev, (self.SEL_SLAB * s_stride,), self.SCORE_DTYPE, "dsa_stile")
 
         def tile_scores(q_slab, rows, t0, t1):
             # Tile [t0, t1) of the pooled plane scored as if it started at pool 0: the row-0
@@ -321,8 +344,11 @@ class QSAIndexer(Module):
             r1 = min(r0 + self.SEL_SLAB, R)
             rows = r1 - r0
             T_slab = min(T, (pos0 + r1) // cr)
-            pool_idx = g_tensor_cache.get_bucketed(dev, rows * kp, torch.int32, "qsa_sel_pool") \
-                .view(rows, kp)
+            if expand:
+                pool_idx = g_tensor_cache.get_bucketed(dev, rows * kp, torch.int32, "qsa_sel_pool") \
+                    .view(rows, kp)
+            else:
+                pool_idx = out_rows[r0 : r1]
             q_slab = q_rows[r0 : r1]
             if T_slab <= 0:
                 pool_idx.fill_(-1)
@@ -336,7 +362,7 @@ class QSAIndexer(Module):
                 # with scores -- into slot 0 of the other workspace for the next tile. Workspaces
                 # are fixed-size per call, so the allocator reuses them across chunks
                 ws = [(torch.empty((rows, 2, kp), dtype = torch.int32, device = dev),
-                       torch.empty((rows, 2, kp), dtype = torch.half, device = dev),
+                       torch.empty((rows, 2, kp), dtype = self.SCORE_DTYPE, device = dev),
                        torch.zeros((rows, 2), dtype = torch.int32, device = dev)) for _ in range(2)]
                 cur = 0
                 tiles = list(range(0, T_slab, t_tile))
@@ -352,12 +378,13 @@ class QSAIndexer(Module):
                         ext.dsa_topk_merge_tiles(
                             w_idx, w_scr, w_cnt, n_idx[:, 0], n_scr[:, 0], n_cnt[:, 0], k_sel)
                         cur ^= 1
-            with torch.cuda.device(dev):
-                _dsa_pool_expand_kernel[(rows, triton.cdiv(k_pad, 256))](
-                    pool_idx, out_rows[r0 : r1], pos0 + r0,
-                    P = cr, SEL = self.block_topk, K_pad = k_pad, KP_pool = kp, TAIL = 1,
-                    SEQ = self.SEL_SLAB, MULTIROW = 0, BLOCK = 256,
-                )
+            if expand:
+                with torch.cuda.device(dev):
+                    _dsa_pool_expand_kernel[(rows, triton.cdiv(k_pad, 256))](
+                        pool_idx, out_rows[r0 : r1], pos0 + r0,
+                        P = cr, SEL = self.block_topk, K_pad = k_pad, KP_pool = kp, TAIL = 1,
+                        SEQ = self.SEL_SLAB, MULTIROW = 0, BLOCK = 256,
+                    )
 
     def select_indices(
         self,
@@ -430,8 +457,25 @@ class QSAIndexer(Module):
         a materialized (bsz, seq, seq) mask (whose SDPA fallback also expands K/V per q head).
         q (bsz, seq, qh, hd) roped, k/v (bsz, seq, kvh, hd); returns (bsz, seq, qh, hd) fp16.
         """
-        from .attention_fn.qsa_triton import qsa_sparse_attend_rows
+        from .attention_fn.qsa_triton import qsa_sparse_attend_rows, qsa_sparse_attend_union, qsa_union_eligible
+        from .attention_fn.smem import NoFittingConfig
         bsz, seq = q.shape[:2]
+        if qsa_union_eligible(seq, 0, attn.num_q_heads, attn.num_kv_heads, attn.head_dim, self.compress_ratio):
+            try:
+                kp = -(-self.block_topk // 32) * 32
+                pool_idx = torch.empty((seq, kp), dtype = torch.int32, device = q.device)
+                o = torch.empty((bsz, seq, attn.num_q_heads, attn.head_dim), dtype = torch.half, device = q.device)
+                pooled_c = pooled.contiguous()
+                nb = pooled_c.shape[1]
+                for b in range(bsz):
+                    self._select_rows(q_idx[b].contiguous(), pooled_c[b], 0, nb, pool_idx, expand = False)
+                    qsa_sparse_attend_union(
+                        q[b].contiguous(), k[b].contiguous(), v[b].contiguous(),
+                        pool_idx, 0, self.block_topk, self.compress_ratio, attn.sm_scale, out = o[b],
+                    )
+                return o
+            except NoFittingConfig:
+                pass
         indices = self.select_indices(q_idx, pooled, past_len = 0, batch_stride = seq)
         o = qsa_sparse_attend_rows(
             q.reshape(bsz * seq, attn.num_q_heads, attn.head_dim).contiguous(),
@@ -488,6 +532,7 @@ class QSAIndexer(Module):
         block_table: torch.Tensor,
         cache_seqlens_cpu: torch.Tensor,
         params: dict,
+        seqlens: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
         Project the current tokens, write raw keys into the paged plane, (re)pool the blocks the
@@ -505,7 +550,8 @@ class QSAIndexer(Module):
         dev = x.device
         cr, H, dk = self.compress_ratio, self.n_heads, self.head_dim
         R = bsz * seqlen
-        seqlens = get_for_device(params, "cache_seqlens", dev, None)
+        if seqlens is None:
+            seqlens = get_for_device(params, "cache_seqlens", dev, None)
         if seqlens is None or seqlens.dtype != torch.int32:
             seqlens = cache_seqlens_cpu.to(device = dev, dtype = torch.int32)
         bt = block_table if block_table.dtype == torch.int32 else block_table.int()
@@ -684,25 +730,552 @@ class QSAIndexer(Module):
         (bsz > 1, MTP verify). K/V for the current tokens must already be written to the cache.
         q: (bsz, seq, num_q_heads, head_dim) roped; q_idx: roped indexer queries from
         update_planes. Returns (bsz, seq, num_q_heads, head_dim) fp16.
+
+        When DEQUANT_TOKENS > 0, a quantized cache's union calls run the FP16 union kernel on K/V
+        dequantized once per call rather than dequantizing each selected block on every row group
+        that loads it: every page of the sequence when it fits DEQUANT_TOKENS, else only the
+        selected blocks in budget-sized slabs of query rows (_union_dequant_slabs). Both forms
+        dequantize with the same kernels and feed the same FP16 kernel, so they are bit-identical.
         """
-        from .attention_fn.qsa_triton import qsa_sparse_attend_rows
+        from .attention_fn.qsa_triton import qsa_sparse_attend_rows, qsa_sparse_attend_union, qsa_union_eligible
+        from .attention_fn.smem import NoFittingConfig
+        from .attention_fn.triton_paged import _get_identity_bt, _get_zeros_i32
         from ..cache.quant import CacheLayer_quant
+        from ..ext import exllamav3_ext as ext
         bsz, seq = q.shape[:2]
-        indices = self.select_indices_paged(layer, q_idx, block_table, cache_seqlens_cpu)
+        kvh, hd = attn.num_kv_heads, attn.head_dim
+        is_quant = isinstance(layer, CacheLayer_quant)
+        use_dequant_once = is_quant and self.DEQUANT_TOKENS > 0
+        if (not is_quant) or use_dequant_once or layer.compand_a == 0.0:
+            if is_quant:
+                qk, sk, qv, sv, kb, vb = layer.get_qkv()
+                k_u, v_u, qc_u, page_size = qk, qv, (sk, sv, kb, vb), qk.shape[1]
+            else:
+                k_u = layer.k.view(-1, kvh, hd)
+                v_u = layer.v.view(-1, kvh, hd)
+                qc_u, page_size = None, layer.k.shape[1]
+            cr = self.compress_ratio
+            lens = [int(cache_seqlens_cpu[b]) for b in range(bsz)]
+            if all(qsa_union_eligible(seq, lens[b], attn.num_q_heads, kvh, hd, cr, page_size)
+                   for b in range(bsz)):
+                try:
+                    kp = -(-self.block_topk // 32) * 32
+                    pool_idx = torch.empty((seq, kp), dtype = torch.int32, device = q.device)
+                    o = torch.empty((bsz, seq, attn.num_q_heads, hd), dtype = torch.half, device = q.device)
+                    pool_flat = layer.pooled.view(-1, self.head_dim)
+                    epp = layer.pooled.shape[1]
+                    bt = block_table.int()
+                    window = False
+                    kd = vd = None
+                    if use_dequant_once:
+                        n_win = [-(-(l + seq) // PAGE_SIZE) for l in lens]
+                        is_sysmem = bool(getattr(layer, "sysmem", False))
+                        window = (not is_sysmem) and max(n_win) * PAGE_SIZE <= self.DEQUANT_TOKENS
+                        if window:
+                            kd = torch.empty((max(n_win), PAGE_SIZE, kvh, hd), dtype = torch.half, device = q.device)
+                            vd = torch.empty_like(kd)
+                    for b in range(bsz):
+                        pos0 = lens[b]
+                        bt_b = bt[b].contiguous()
+                        self._select_pools_b(q_idx, b, pool_flat, pos0, seq, bt_b, epp, pool_idx)
+                        if not is_quant or not use_dequant_once:
+                            qsa_sparse_attend_union(
+                                q[b].contiguous(), k_u, v_u, pool_idx, pos0,
+                                self.block_topk, cr, attn.sm_scale,
+                                block_table = bt_b, page_size = page_size, out = o[b],
+                                qc = qc_u, n_kv_heads = kvh,
+                                stage_unique = bool(getattr(layer, "sysmem", False)),
+                            )
+                        elif window:
+                            # Whole pages: rows past the sequence are loaded too (masked), so they must be finite
+                            n = n_win[b]
+                            kd_n, vd_n = kd[:n], vd[:n]
+                            ext.dequant_cache_paged_window(
+                                layer.qk, layer.sk, kd_n, layer.qv, layer.sv, vd_n, _get_zeros_i32(q.device, 1),
+                                bt[b : b + 1, : n].contiguous(), PAGE_SIZE, n * PAGE_SIZE, layer.compand_a,
+                            )
+                            qsa_sparse_attend_union(
+                                q[b].contiguous(), kd_n.view(-1, kvh, hd), vd_n.view(-1, kvh, hd), pool_idx, pos0,
+                                self.block_topk, cr, attn.sm_scale,
+                                block_table = _get_identity_bt(q.device, n), page_size = PAGE_SIZE, out = o[b],
+                            )
+                        else:
+                            self._union_dequant_slabs(layer, attn, q[b].contiguous(), pool_idx, pos0, bt_b, o[b])
+                    return o
+                except NoFittingConfig:
+                    pass
+        if is_quant and layer.compand_a != 0.0:
+            # Online _qc_load_kt/_qc_load_v does not support companding: dequantize only the
+            # selected blocks through _dequant_slabs and run the fp16 row-gather kernel.
+            o = torch.empty((bsz, seq, attn.num_q_heads, hd), dtype = torch.half, device = q.device)
+            bt = block_table.int()
+            pool_flat = layer.pooled.view(-1, self.head_dim)
+            epp = layer.pooled.shape[1]
+            cr = self.compress_ratio
+            kp = -(-self.block_topk // 32) * 32
+            k_pad = self.k_pad()
+            pool_idx = torch.empty((seq, kp), dtype = torch.int32, device = q.device)
+            indices_b = torch.empty((seq, k_pad), dtype = torch.int32, device = q.device)
+            for b in range(bsz):
+                pos0 = int(cache_seqlens_cpu[b])
+                bt_b = bt[b].contiguous()
+                self._select_pools_b(q_idx, b, pool_flat, pos0, seq, bt_b, epp, pool_idx)
+                self._rows_dequant_slabs(layer, attn, q[b].contiguous(), pool_idx, indices_b, pos0, bt_b, o[b])
+            return o
+        indices = self._select_indices_fallback(layer, q_idx, block_table, cache_seqlens_cpu)
         bt_rows = block_table.int().unsqueeze(1).expand(bsz, seq, -1) \
             .reshape(bsz * seq, -1).contiguous()
-        if isinstance(layer, CacheLayer_quant):
+        if is_quant:
             # Packed pages, dequantized online by the gather kernel
             qk, sk, qv, sv, kb, vb = layer.get_qkv()
             k_arg, v_arg, qc, page_size = qk, qv, (sk, sv, kb, vb), qk.shape[1]
         else:
-            k_arg = layer.k.view(-1, attn.num_kv_heads, attn.head_dim)
-            v_arg = layer.v.view(-1, attn.num_kv_heads, attn.head_dim)
+            k_arg = layer.k.view(-1, kvh, hd)
+            v_arg = layer.v.view(-1, kvh, hd)
             qc, page_size = None, layer.k.shape[1]
         o = qsa_sparse_attend_rows(
-            q.reshape(bsz * seq, attn.num_q_heads, attn.head_dim).contiguous(),
+            q.reshape(bsz * seq, attn.num_q_heads, hd).contiguous(),
             k_arg, v_arg, indices, attn.sm_scale,
             block_table = bt_rows, page_size = page_size,
-            qc = qc, n_kv_heads = attn.num_kv_heads,
+            qc = qc, n_kv_heads = kvh,
+        )
+        return o.view(bsz, seq, attn.num_q_heads, hd)
+
+    def _select_pools_b(self, q_idx_state, b: int, pool_flat, pos0: int, seq: int, bt_b, epp: int, pool_idx):
+        self._select_rows(
+            q_idx_state[b].contiguous(), pool_flat, pos0, (pos0 + seq) // self.compress_ratio,
+            pool_idx, block_table = bt_b, epp = epp, expand = False,
+        )
+
+    def _select_indices_fallback(self, layer, q_idx_state, block_table, cache_seqlens_cpu):
+        return self.select_indices_paged(layer, q_idx_state, block_table, cache_seqlens_cpu)
+
+    def _dequant_slabs(self, layer, dev, mark_rows, R: int, unit: int, min_rows: int, tail_min: int):
+        """
+        FP16 dequant of the K/V blocks a quantized cache's sparse call reads. Splits R query rows into consecutive
+        slabs whose blocks fit DEQUANT_TOKENS and dequantizes each slab's blocks. Yields (r0, r1, k, v, slot_end) per
+        slab: k / v (cap, block, token_dim) fp16 holding the slab's physical blocks in ascending order; slot_end the
+        inclusive running count of staged physical blocks, (num_pages * blocks_per_page,) i32, so a block pb the slab
+        reads sits at slot_end[pb] - 1. mark_rows(mark, r0, r1) sets mark[pb] for every block rows [r0, r1) read.
+        """
+        from ..ext import exllamav3_ext as ext
+        source = [layer.qk, layer.qv, layer.sk, layer.sv]
+        block = self.compress_ratio
+        bpp = PAGE_SIZE // block
+        budget_tok = self.DEQUANT_TOKENS if self.DEQUANT_TOKENS > 0 else 131072
+        budget = max(1, budget_tok // block)
+        n_phys = source[0].shape[0] * bpp
+        full = min(-(-budget // bpp) * bpp, n_phys)
+        piece = max(1, min(self.DEQUANT_PIECE_TOKENS // block, full))
+        mark = torch.empty((n_phys,), dtype = torch.uint8, device = dev)
+        packed = [torch.empty((piece, block, *p.shape[2:]), dtype = p.dtype, device = dev) for p in source]
+        qk, qv, sk, sv = packed
+
+        def fit(s, rest):
+            if s >= rest:
+                return rest
+            s = max(min_rows, s // unit * unit)
+            if s >= rest:
+                return rest
+            if rest - s < tail_min:
+                s = rest - tail_min if rest - tail_min >= min_rows else rest
+            return s
+
+        fp16, cap = None, 0
+        slabs = []
+        # Diagnostics (tests, benchmarks): (rows, blocks dequantized) per slab
+        self.last_dequant_slabs = slabs
+        r0, s = 0, R
+        while r0 < R:
+            s = fit(s, R - r0)
+            while True:
+                mark.zero_()
+                mark_rows(mark, r0, r0 + s)
+                slot_end = torch.cumsum(mark, 0, dtype = torch.int32)
+                d = int(slot_end[-1])
+                if d <= budget:
+                    break
+                s2 = fit(s * budget // d, R - r0)
+                if s2 >= s:
+                    break
+                s = s2
+            if d > cap:
+                cap = -(-d // bpp) * bpp if (r0 == 0 and s == R) else max(full, -(-d // bpp) * bpp)
+                fp16 = None
+                fp16 = [torch.empty((cap, block, layer.token_dim), dtype = torch.half, device = dev) for _ in range(2)]
+            src = torch.nonzero_static(mark, size = d).view(-1)
+            for c0 in range(0, d, piece):
+                n = min(piece, d - c0)
+                for p, st in zip(source, packed):
+                    torch.index_select(p.view(n_phys, -1), 0, src[c0 : c0 + n], out = st.view(piece, -1)[:n])
+                ext.dequant_cache_cont(qk[:n], sk[:n], fp16[0][c0 : c0 + n], layer.compand_a)
+                ext.dequant_cache_cont(qv[:n], sv[:n], fp16[1][c0 : c0 + n], layer.compand_a)
+            slabs.append((s, d))
+            yield r0, r0 + s, fp16[0], fp16[1], slot_end
+            r0 += s
+
+    def _union_dequant_slabs(self, layer, attn, q_b, pool_idx, pos0: int, bt_b, o_b):
+        """qsa_sparse_attend_union of one sequence on its selected blocks dequantized to fp16, through a
+        block-granular table (page = block)."""
+        import triton
+        from .attention_fn.qsa_triton import qsa_sparse_attend_union, _qsa_block_mark_kernel, _qsa_block_table_kernel
+        seq = q_b.shape[0]
+        cr, kvh, hd = self.compress_ratio, attn.num_kv_heads, attn.head_dim
+        dev = q_b.device
+        bpp = PAGE_SIZE // cr
+        # The kernel attends groups of G = min(8, 64 // group_size) consecutive rows over the union of their
+        # blocks, the group boundaries counted from the call's first row: slabs start on one
+        G = min(8, 64 // (attn.num_q_heads // kvh))
+
+        def mark_rows(mark, r0, r1):
+            # Selected pools (the first block_topk columns, as the kernel's scatter reads) and each row's own
+            # block, which holds its incomplete tail
+            with torch.cuda.device(dev):
+                _qsa_block_mark_kernel[(r1 - r0,)](
+                    pool_idx, self.block_topk, pool_idx.shape[1], bt_b, pos0, r0, mark,
+                    CR = cr, BPP = bpp, BLOCK = 512,
+                )
+
+        for r0, r1, k, v, slot_end in self._dequant_slabs(layer, dev, mark_rows, seq, G, G, 1):
+            nb = -(-(pos0 + r1) // cr)
+            table = torch.empty((nb,), dtype = torch.int32, device = dev)
+            with torch.cuda.device(dev):
+                _qsa_block_table_kernel[(triton.cdiv(nb, 1024),)](bt_b, slot_end, table, nb, BPP = bpp, BLOCK = 1024)
+            qsa_sparse_attend_union(
+                q_b[r0 : r1], k.view(-1, kvh, hd), v.view(-1, kvh, hd), pool_idx[r0 : r1],
+                pos0 + r0, self.block_topk, cr, attn.sm_scale, block_table = table, page_size = cr,
+                out = o_b[r0 : r1],
+            )
+
+    def _rows_dequant_slabs(self, layer, attn, q_b, pool_idx, indices_b, pos0: int, bt_b, o_b):
+        """qsa_sparse_attend_rows fallback for companded quantized caches: dequantizes only the
+        selected blocks (with compand_a) into fp16 slabs and gathers through a block-granular table."""
+        import triton
+        from .attention_fn.dsa_triton import _dsa_pool_expand_kernel
+        from .attention_fn.qsa_triton import qsa_sparse_attend_rows, _qsa_block_mark_kernel, _qsa_block_table_kernel
+        seq = q_b.shape[0]
+        cr, kvh, hd = self.compress_ratio, attn.num_kv_heads, attn.head_dim
+        dev = q_b.device
+        bpp = PAGE_SIZE // cr
+        k_pad = indices_b.shape[1]
+        kp = pool_idx.shape[1]
+
+        if cr > 1:
+            with torch.cuda.device(dev):
+                for r0 in range(0, seq, self.SEL_SLAB):
+                    r1 = min(r0 + self.SEL_SLAB, seq)
+                    _dsa_pool_expand_kernel[(r1 - r0, triton.cdiv(k_pad, 256))](
+                        pool_idx[r0 : r1], indices_b[r0 : r1], pos0 + r0,
+                        P = cr, SEL = self.block_topk, K_pad = k_pad, KP_pool = kp, TAIL = 1,
+                        SEQ = self.SEL_SLAB, MULTIROW = 0, BLOCK = 256,
+                    )
+        else:
+            indices_b = pool_idx
+
+        def mark_rows(mark, r0, r1):
+            with torch.cuda.device(dev):
+                _qsa_block_mark_kernel[(r1 - r0,)](
+                    pool_idx, self.block_topk, kp, bt_b, pos0, r0, mark,
+                    CR = cr, BPP = bpp, BLOCK = 512,
+                )
+
+        for r0, r1, k, v, slot_end in self._dequant_slabs(layer, dev, mark_rows, seq, 1, 1, 1):
+            nb = -(-(pos0 + r1) // cr)
+            table = torch.empty((nb,), dtype = torch.int32, device = dev)
+            with torch.cuda.device(dev):
+                _qsa_block_table_kernel[(triton.cdiv(nb, 1024),)](bt_b, slot_end, table, nb, BPP = bpp, BLOCK = 1024)
+            o_b[r0 : r1] = qsa_sparse_attend_rows(
+                q_b[r0 : r1].contiguous(), k.view(-1, kvh, hd), v.view(-1, kvh, hd),
+                indices_b[r0 : r1].contiguous(), attn.sm_scale,
+                block_table = table, page_size = cr,
+            )
+
+
+class DSAIndexer(Module):
+    """
+    Token-level NoPE DeepSeek-style Lightning Indexer plugin for Attention (NemoChonk / Mistral 5).
+
+    Implements the same Attention.qsa_indexer interface as QSAIndexer (with compress_ratio = 1,
+    aliasing raw_k to pooled on CacheLayer_qsa / CacheLayer_qsa_quant):
+      - q_idx = wq_b(LayerNorm(x))      (B, S, n_heads, head_dim)
+      - k_idx = LayerNorm(wk(x))        (B, S, head_dim)
+      - w_idx = weights_proj(x)         (B, S, n_heads)
+      - score[r, s] = sum_h w_idx[r, h] * relu(q_idx[r, h] . k_idx[s]) / sqrt(head_dim * n_heads)
+
+    The three small router-like projections stay unquantized FP16 (qmap = None), matching
+    MLAttention's indexer key/weight convention.
+    """
+
+    SEL_SLAB = QSAIndexer.SEL_SLAB
+    SEL_TILE = QSAIndexer.SEL_TILE
+    SCORE_DTYPE = QSAIndexer.SCORE_DTYPE
+    DEQUANT_TOKENS = QSAIndexer.DEQUANT_TOKENS
+    DEQUANT_PIECE_TOKENS = QSAIndexer.DEQUANT_PIECE_TOKENS
+    k_pad = QSAIndexer.k_pad
+    _dequant_slabs = QSAIndexer._dequant_slabs
+    _union_dequant_slabs = QSAIndexer._union_dequant_slabs
+    _rows_dequant_slabs = QSAIndexer._rows_dequant_slabs
+    sparse_attend = QSAIndexer.sparse_attend
+
+    def __init__(
+        self,
+        config: Config | None,
+        key: str,
+        hidden_size: int,
+        n_heads: int,
+        head_dim: int,
+        token_budget: int,
+        norm_eps: float = 1e-6,
+        key_q_norm: str = "indexer_q_input_norm",
+        key_wq_b: str = "indexer_wq_b",
+        key_wk: str = "indexer_wk",
+        key_k_norm: str = "indexer_k_norm",
+        key_weights: str = "indexer_weights_proj",
+        submodules: dict | None = None,
+    ):
+        super().__init__(config = config, key = key, qmap = None)
+        self.hidden_size = hidden_size
+        self.n_heads = n_heads
+        self.head_dim = head_dim
+        self.token_budget = token_budget
+        self.compress_ratio = 1
+        self.block_topk = token_budget
+        self.norm_eps = norm_eps
+        self.weight_scale = (head_dim * n_heads) ** -0.5
+        self.scale = self.weight_scale
+
+        def _sub(name, factory):
+            m = submodules[name] if submodules is not None else factory()
+            self.register_submodule(m)
+            return m
+
+        self.q_input_norm = _sub("q_input_norm", lambda: LayerNorm(
+            config, f"{key}.{key_q_norm}", norm_eps, out_dtype = torch.half,
+        ))
+        self.wq_b = _sub("wq_b", lambda: Linear(
+            config, f"{key}.{key_wq_b}", hidden_size, n_heads * head_dim,
+            qmap = None, out_dtype = torch.half, pad_to = 1,
+        ))
+        self.wk = _sub("wk", lambda: Linear(
+            config, f"{key}.{key_wk}", hidden_size, head_dim,
+            qmap = None, out_dtype = torch.half, pad_to = 1,
+        ))
+        self.k_norm = _sub("k_norm", lambda: LayerNorm(
+            config, f"{key}.{key_k_norm}", norm_eps, out_dtype = torch.half,
+        ))
+        self.weights_proj = _sub("weights_proj", lambda: Linear(
+            config, f"{key}.{key_weights}", hidden_size, n_heads,
+            qmap = None, out_dtype = torch.half, pad_to = 1,
+        ))
+
+    _tp_submodules = ("q_input_norm", "wq_b", "wk", "k_norm", "weights_proj")
+
+    def storage_size(self):
+        return self.wq_b.storage_size() + self.wk.storage_size() + self.weights_proj.storage_size()
+
+    def tp_export(self, plan, producer):
+        assert self.device is not None, "Cannot export module for TP before loading."
+        return {
+            "cls": DSAIndexer,
+            "kwargs": {
+                "key": self.key,
+                "hidden_size": self.hidden_size,
+                "n_heads": self.n_heads,
+                "head_dim": self.head_dim,
+                "token_budget": self.token_budget,
+                "norm_eps": self.norm_eps,
+            },
+            **{n: getattr(self, n).tp_export(plan, producer) for n in self._tp_submodules},
+            "device": self.device,
+        }
+
+    @staticmethod
+    def tp_import(local_context, exported, plan):
+        subs = {n: exported[n]["cls"].tp_import(local_context, exported[n], plan) for n in DSAIndexer._tp_submodules}
+        module = DSAIndexer(config = None, **exported["kwargs"], submodules = subs)
+        module.device = local_context["device"]
+        return module
+
+    @override
+    def optimizer_targets(self):
+        return []
+
+    @override
+    def forward(self, x: torch.Tensor, params: dict, out_dtype: torch.dtype | None = None):
+        raise RuntimeError("DSAIndexer is not a standalone graph module; use update_planes()/sparse_attend()")
+
+    def sparse_threshold(self) -> int:
+        return self.token_budget
+
+    def _project_q(self, x: torch.Tensor, params: dict):
+        bsz, seq = x.shape[:2]
+        q_in = self.q_input_norm.forward(x, params, out_dtype = torch.half)
+        q_idx = self.wq_b.forward(q_in, params).view(bsz, seq, self.n_heads, self.head_dim)
+        w_idx = self.weights_proj.forward(x, params)
+        return q_idx, w_idx
+
+    def project(self, x: torch.Tensor, rope, params: dict, position: int = 0):
+        k_idx = self.k_norm.forward(self.wk.forward(x, params), params, out_dtype = torch.half)
+        q_idx, w_idx = self._project_q(x, params)
+        return (q_idx, w_idx), k_idx
+
+    def pool_keys(self, raw_k: torch.Tensor, rope, params: dict):
+        return raw_k
+
+    def update_planes(
+        self,
+        layer,
+        x: torch.Tensor,
+        rope,
+        block_table: torch.Tensor,
+        cache_seqlens_cpu: torch.Tensor,
+        params: dict,
+        seqlens: torch.Tensor | None = None,
+    ):
+        from .attention_fn.mla_triton import _mla_plane_update_kernel
+        from ..util.tensor import get_for_device
+        bsz, seqlen, _ = x.shape
+        dev = x.device
+        dk = self.head_dim
+        R = bsz * seqlen
+        if seqlens is None:
+            seqlens = get_for_device(params, "cache_seqlens", dev, None)
+        if seqlens is None or seqlens.dtype != torch.int32:
+            seqlens = cache_seqlens_cpu.to(device = dev, dtype = torch.int32)
+        bt = block_table if block_table.dtype == torch.int32 else block_table.int()
+        bt = bt.contiguous()
+
+        k_idx = self.k_norm.forward(self.wk.forward(x, params), params, out_dtype = torch.half).contiguous()
+        with torch.cuda.device(dev):
+            _mla_plane_update_kernel[(R,)](
+                k_idx, layer.pooled, bt, seqlens, bt.shape[1], seqlen,
+                page_size = layer.pooled.shape[1], D = dk, DST_D = 0, DST_OFF = 0,
+            )
+
+        if int(cache_seqlens_cpu.max().item()) + seqlen <= self.token_budget:
+            return None
+        return self._project_q(x, params)
+
+    def _select_row_indices(
+        self,
+        q_idx_b: torch.Tensor,      # (seq, H_i, D_i) fp16
+        w_idx_b: torch.Tensor,      # (seq, H_i) fp16
+        k_idx_pool: torch.Tensor,   # flat (N, D_i) fp16
+        pos0: int,
+        kv_len: int,
+        bt_b: torch.Tensor | None,  # (npr,) int32 or None
+        k_pad: int,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        from .attention_fn.dsa_triton import dsa_indexer_scores
+        from ..ext import exllamav3_ext as ext
+        from ..util.tensor import g_tensor_cache
+        seq = q_idx_b.shape[0]
+        dev = q_idx_b.device
+        if kv_len <= self.token_budget:
+            # Dense causal prefix for a shorter row in a mixed batch
+            if out is None:
+                out = torch.full((seq, k_pad), -1, dtype = torch.int32, device = dev)
+            else:
+                out.fill_(-1)
+            cols = torch.arange(kv_len, dtype = torch.int32, device = dev)[None, :]
+            q_pos = torch.arange(pos0, pos0 + seq, dtype = torch.int32, device = dev)[:, None]
+            out[:, :kv_len] = torch.where(cols <= q_pos, cols, -1)
+            return out
+        if out is None:
+            out = torch.empty((seq, k_pad), dtype = torch.int32, device = dev)
+        k_sel = self.token_budget
+        epp = PAGE_SIZE if bt_b is not None else 0
+        t_tile = self.SEL_TILE
+        if bt_b is not None:
+            t_tile = max(epp, t_tile // epp * epp)
+        s_stride = -(-t_tile // 128) * 128
+        s_backing = g_tensor_cache.get(dev, (self.SEL_SLAB * s_stride,), self.SCORE_DTYPE, "dsa_stile")
+        q_c = q_idx_b.contiguous()
+        w_c = w_idx_b.contiguous()
+
+        def tile_scores(q_slab, w_slab, rows, r0, t0, t1):
+            sc = s_backing[: rows * s_stride].view(rows, s_stride)
+            if bt_b is None:
+                return dsa_indexer_scores(
+                    q_slab, w_slab, k_idx_pool[t0 : t1], pos0 + r0 - t0,
+                    compress_rate = 1, bound_max = t1 - t0,
+                    scores = sc, scale = self.weight_scale,
+                )
+            bt = bt_b[t0 // epp : -(-t1 // epp)] if t0 else bt_b
+            return dsa_indexer_scores(
+                q_slab, w_slab, k_idx_pool, pos0 + r0 - t0,
+                compress_rate = 1, bound_max = t1 - t0,
+                scores = sc, block_table = bt, epp = epp, scale = self.weight_scale,
+            )
+
+        for r0 in range(0, seq, self.SEL_SLAB):
+            r1 = min(r0 + self.SEL_SLAB, seq)
+            rows = r1 - r0
+            T_slab = min(kv_len, pos0 + r1)
+            q_slab = q_c[r0:r1]
+            w_slab = w_c[r0:r1]
+            if T_slab <= t_tile:
+                sc = tile_scores(q_slab, w_slab, rows, r0, 0, T_slab)
+                ext.dsa_topk(sc, out[r0:r1], min(k_sel, T_slab), None, 0)
+            else:
+                ws = [(torch.empty((rows, 2, k_pad), dtype = torch.int32, device = dev),
+                       torch.empty((rows, 2, k_pad), dtype = self.SCORE_DTYPE, device = dev),
+                       torch.zeros((rows, 2), dtype = torch.int32, device = dev)) for _ in range(2)]
+                cur = 0
+                tiles = list(range(0, T_slab, t_tile))
+                for n, t0 in enumerate(tiles):
+                    t1 = min(t0 + t_tile, T_slab)
+                    sc = tile_scores(q_slab, w_slab, rows, r0, t0, t1)
+                    w_idx, w_scr, w_cnt = ws[cur]
+                    ext.dsa_topk_tile(sc, w_idx, w_scr, w_cnt, 1, min(k_sel, t1 - t0), t0)
+                    if n == len(tiles) - 1:
+                        ext.dsa_topk_merge_tiles(w_idx, w_scr, w_cnt, out[r0:r1], None, None, k_sel)
+                    else:
+                        n_idx, n_scr, n_cnt = ws[cur ^ 1]
+                        ext.dsa_topk_merge_tiles(
+                            w_idx, w_scr, w_cnt, n_idx[:, 0], n_scr[:, 0], n_cnt[:, 0], k_sel)
+                        cur ^= 1
+        return out
+
+    def sparse_attend_nc(self, attn, q, k, v, q_idx_state, k_idx):
+        from .attention_fn.qsa_triton import qsa_sparse_attend_rows
+        q_idx, w_idx = q_idx_state
+        bsz, seq = q.shape[:2]
+        k_pad = -(-min(self.token_budget, seq) // 32) * 32
+        indices = torch.empty((bsz, seq, k_pad), dtype = torch.int32, device = q.device)
+        for b in range(bsz):
+            idx_b = self._select_row_indices(
+                q_idx[b], w_idx[b], k_idx[b].contiguous(), 0, seq, None, k_pad,
+            )
+            if b > 0:
+                idx_b = torch.where(idx_b >= 0, idx_b + b * seq, -1)
+            indices[b] = idx_b
+        o = qsa_sparse_attend_rows(
+            q.reshape(bsz * seq, attn.num_q_heads, attn.head_dim).contiguous(),
+            k.reshape(bsz * seq, attn.num_kv_heads, attn.head_dim).contiguous(),
+            v.reshape(bsz * seq, attn.num_kv_heads, attn.head_dim).contiguous(),
+            indices.view(bsz * seq, k_pad), attn.sm_scale,
         )
         return o.view(bsz, seq, attn.num_q_heads, attn.head_dim)
+
+    def _select_pools_b(self, q_idx_state, b: int, pool_flat, pos0: int, seq: int, bt_b, epp: int, pool_idx):
+        q_idx, w_idx = q_idx_state
+        self._select_row_indices(
+            q_idx[b], w_idx[b], pool_flat, pos0, pos0 + seq, bt_b, pool_idx.shape[1], out = pool_idx,
+        )
+
+    def _select_indices_fallback(self, layer, q_idx_state, block_table, cache_seqlens_cpu):
+        q_idx, w_idx = q_idx_state
+        bsz, seq = q_idx.shape[:2]
+        bt = block_table.int().contiguous()
+        k_pool = layer.pooled.view(-1, self.head_dim)
+        max_kv = int(cache_seqlens_cpu.max().item()) + seq
+        k_pad = -(-min(self.token_budget, max_kv) // 32) * 32
+        indices = torch.empty((bsz, seq, k_pad), dtype = torch.int32, device = q_idx.device)
+        for b in range(bsz):
+            pos0 = int(cache_seqlens_cpu[b])
+            self._select_row_indices(
+                q_idx[b], w_idx[b], k_pool, pos0, pos0 + seq, bt[b], k_pad, out = indices[b],
+            )
+        return indices.view(bsz * seq, k_pad)

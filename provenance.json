@@ -1,21 +1,18 @@
 {
-  "created_at": "2026-10-16T09:53:35.566405+08:00",
+  "created_at": "2026-12-21T13:17:48+08:00",
   "target": "Windows x64 / AMD gfx1201",
-  "exllamav3_base_commit": "7b3e6898f381ae59a75db7e7608199ee48ae7e0c",
+  "exllamav3_base": "turboderp-org/exllamav3 v1.7.5 030a1bd4e710207af7d1020d59dfc69eece2b337",
+  "exllamav3_patches": "patches/0001-windows-gfx1201-dflash2.patch",
   "python": "3.12.0",
   "torch": "2.13.0+rocm10.1.0",
   "triton_windows": "3.7.1.post27",
-  "model_weights": "External shared model folders selected through models.json",
+  "build_torch": "2.13.0+rocm10.0.0rc4",
+  "model_weights": "External model folders (not included)",
   "native_extensions": {
-    "exllamav3_ext.pyd": "80f466608e98d39b0995b92cd13065a19ade5dacdb7df50f42212228953cf7f8",
+    "exllamav3_ext.pyd": "5df79d81f376119c13042a393d9ae8a633b54c878b3913a97f55b631b0c04bcf",
     "hip_utils.pyd": "88a529dc76e90a9876bd568bdd0df4185216eeb19ae67518f519ec5ac774adaf"
   },
-  "app_source_commit": "3acdb6a9",
-  "native_build": {
-    "generation": 3,
-    "artifact_bytes": 22763008,
-    "gpu_arch": "gfx1201",
-    "wmma_max_rows": 64,
-    "wmma_tn": "1/2/4"
-  }
+  "rdna4_recipe": "parth-thakre/exl3-rdna4-recipe 613b4d2fbfc71c7fd1b5017ae96f32e8e5471fdf features 0001-0004",
+  "runtime": "BBQ2077/exl3-windows-gfx1201",
+  "server_base": "BBQ2077/exl3-1.6.7-windows-gfx1201-inkling 2436173"
 }

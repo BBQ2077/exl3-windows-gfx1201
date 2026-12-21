@@ -1,16 +1,19 @@
 from __future__ import annotations
 import os
+import time
 import multiprocessing
 from multiprocessing import shared_memory
 import numpy as np
 import torch
 
 from ..ext import exllamav3_ext as ext
+from ..util.backend import MOE_MEMOPS
 from ..util.device_copy import host_to_device
 from ..util.misc import Cleanupper, install_parent_death_signal
 from ..util.shm import check_shm_capacity
 from ..util.memory import check_host_memory, windows_memory_status
-from .moe_cpu_affinity import plan_host_cpus, default_worker_threads, apply_process_affinity, process_cpus
+from .moe_cpu_affinity import (plan_host_cpus, parse_host_lps, default_worker_threads,
+                              apply_process_affinity, process_cpus)
 from .model_tp_cuda import (
     cuda_host_register,
     cuda_host_unregister,
@@ -106,7 +109,10 @@ class MoeCpuTuning:
         # draft/MTP equivalent) takes precedence per host when set (MoeCpuHost.__init__).
         # Default: physical cores minus host_cores; cpu_count/2 when host_cores is 0 or the
         # topology is unreadable
-        _, n_phys = ext.exl3_moe_cpu_core_order()
+        order, n_phys = ext.exl3_moe_cpu_core_order()
+        # The pools' placement (moe_mul1.cpp): the main one pins the physical-core prefix of the core order, the
+        # others its SMT siblings, wrapping around when short
+        self.n_phys, self.n_lps = n_phys, len(order)
         self.threads = int(os.environ.get(
             "EXL3_MOE_CPU_THREADS",
             default_worker_threads(n_phys, self.host_cores) if n_phys and self.host_cores > 0
@@ -124,7 +130,7 @@ class MoeCpuTuning:
         # Packed ("swizzled") expert trellis layout: repacked at arena rehome so the banded
         # CPU kernels' tile groups stream sequentially from DRAM. The group is per matrix and
         # ISA-dependent -- exl3_moe_cpu_swizzle_group is the single rule (band-8 on the
-        # AVX-512 tiers, band-2 + planar dwords on AVX2, native on scalar).
+        # AVX-512 tiers, band-2 + planar dwords/halfwords on AVX2, native on scalar).
         # EXL3_MOE_CPU_SWIZZLE=0 restores the native layout everywhere.
         self.swizzle = os.environ.get("EXL3_MOE_CPU_SWIZZLE", "1") != "0"
         # Experts read per deferred-load pass when the worker loads a layer. Each pass is read
@@ -167,10 +173,25 @@ class MoeCpuTuning:
         # on the GPU side
         self.mtile = os.environ.get("EXL3_MOE_MTILE", "1") != "0"
 
+        # CPU kernel tier selection policy (EXL3_MOE_CPU_TIER):
+        #   auto (default): sub-1s mini-benchmark of all hardware-supported SIMD tiers on worker
+        #                   startup, picking the fastest tier for the active layout & thread count.
+        #   heuristic:      static highest-supported tier (vbmi > vnni > bw > avx2 > scalar).
+        #   <tier name>:    pin a specific tier (scalar, avx2, bw, vnni, vbmi).
+        # When EXL3_MOE_CPU_MAX_ISA is set without EXL3_MOE_CPU_TIER, default to heuristic so
+        # legacy ISA-cap tests and scripts always exercise the exact tier they capped to.
+        tier_env = os.environ.get("EXL3_MOE_CPU_TIER", "").strip().lower()
+        if tier_env:
+            self.tier_mode = tier_env
+        elif os.environ.get("EXL3_MOE_CPU_MAX_ISA", "").strip():
+            self.tier_mode = "heuristic"
+        else:
+            self.tier_mode = "auto"
+
         # --- debug / kill switches ---
         self.stream_debug = bool(os.environ.get("EXL3_MOE_STREAM_DEBUG"))
         self.cpu_prof = bool(os.environ.get("EXL3_MOE_CPU_PROF"))
-        self.memops = os.environ.get("EXL3_MOE_MEMOPS", "1") != "0"
+        self.memops = MOE_MEMOPS
 
 
 TUNING = MoeCpuTuning()
@@ -178,39 +199,99 @@ ext.exl3_moe_cpu_set_memops(TUNING.memops)
 
 # Host placement is per process: planned for the first started host's worker count and kept
 # for later hosts (MTP head, draft model, reload). Workers spawned after it restore the
-# pre-pin mask (_HOST_ORIG_CPUS) so their pool can pin outside the host's LPs
+# pre-pin mask (_HOST_ORIG_CPUS) so their pool can pin outside the host's LPs. The placement
+# is released by _restore_host_affinity() when the last counted host shuts down, so the
+# process-wide mask does not leak into processes spawned afterwards (or into a later load,
+# which then replans from the full mask instead of reusing a stale one)
 _HOST_AFFINITY_THREADS: int | None = None
 _HOST_ORIG_CPUS: list[int] | None = None
+_HOST_ORIG_TORCH_THREADS: int | None = None
+_HOST_AFFINITY_LIVE: int = 0
+
+# Resolved CPU kernel tier for this process (shared across parent, worker(s), and reloads so
+# every layer's packed trellis layout matches the parent's GPU unswizzle/swap views)
+_RESOLVED_TIER: str | None = None
+_RESOLVED_TIER_TIMINGS: list[tuple[str, float]] = []
 
 
-def _apply_host_affinity(threads: int, host_cores: int):
+def _apply_host_affinity(threads: int, host_cores: int) -> bool:
     """Confine the host process to the CPUs the worker pool leaves free. Never raises: an OS
-    failure leaves the host unpinned with a notice."""
-    global _HOST_AFFINITY_THREADS, _HOST_ORIG_CPUS
+    failure leaves the host unpinned with a notice. Returns True when this host joined the
+    process-wide placement (its shutdown must release it via _restore_host_affinity), False
+    when no placement is active for this host."""
+    global _HOST_AFFINITY_THREADS, _HOST_ORIG_CPUS, _HOST_ORIG_TORCH_THREADS, _HOST_AFFINITY_LIVE
     if _HOST_AFFINITY_THREADS is not None:
         if threads > _HOST_AFFINITY_THREADS:
             print(f" -- CPU MoE host affinity: placement planned for {_HOST_AFFINITY_THREADS} workers, "
                   f"kept for a {threads}-thread worker")
-        return
+        if _HOST_ORIG_CPUS is None:
+            return False
+        _HOST_AFFINITY_LIVE += 1
+        return True
     _HOST_AFFINITY_THREADS = threads
-    order, n_phys = ext.exl3_moe_cpu_core_order()
-    cpus = plan_host_cpus(order, n_phys, threads, host_cores)
+    env_lps = os.environ.get("EXL3_MOE_HOST_LPS", "").strip()
+    if env_lps:
+        try:
+            cpus = parse_host_lps(env_lps)
+        except ValueError as e:
+            print(f" !! CPU MoE host affinity: invalid EXL3_MOE_HOST_LPS ({e}); host threads left unpinned")
+            return False
+    else:
+        cpus = None
     if cpus is None:
-        if host_cores > 0 and n_phys:
-            print(" -- CPU MoE host affinity: no LP free of workers in one processor group; "
-                  "host threads left unpinned")
-        return
+        order, n_phys = ext.exl3_moe_cpu_core_order()
+        cpus = plan_host_cpus(order, n_phys, threads, host_cores)
+        if cpus is None:
+            if host_cores > 0 and n_phys:
+                print(" -- CPU MoE host affinity: no LP free of workers in one processor group; "
+                      "host threads left unpinned")
+            return False
     try:
         orig = process_cpus()
     except OSError as e:
         print(f" !! CPU MoE host affinity: {e}; host threads left unpinned")
-        return
+        return False
     err = apply_process_affinity(cpus)
     if err is not None:
         print(f" !! CPU MoE host affinity: {err}; host threads left unpinned")
-        return
+        return False
     _HOST_ORIG_CPUS = orig
+    _HOST_AFFINITY_LIVE = 1
+    # Cap PyTorch's CPU OpenMP pool to the host's pinned LP budget: leaving 24+ libgomp/vcomp
+    # threads spinning on 1-2 LPs causes catastrophic barrier thrashing on CPU tensor ops
+    # (e.g. TableEmbedding / RAM RowTable index_select & unique at 32k tokens)
+    host_threads = max(1, len(cpus))
+    cur_torch_threads = torch.get_num_threads()
+    if cur_torch_threads > host_threads:
+        _HOST_ORIG_TORCH_THREADS = cur_torch_threads
+        torch.set_num_threads(host_threads)
     print(f" -- CPU MoE host affinity: host on LPs {[enc & 0xFFFF for enc in cpus]}")
+    return True
+
+
+def _restore_host_affinity():
+    """Release one host's share of the process-wide placement. When the last counted host
+    shuts down, restore the mask _apply_host_affinity() saved and reset the globals, so a
+    later load replans and processes spawned afterwards no longer inherit the confined
+    mask. Never raises: a failed restore leaves a notice and the globals reset."""
+    global _HOST_AFFINITY_THREADS, _HOST_ORIG_CPUS, _HOST_ORIG_TORCH_THREADS, _HOST_AFFINITY_LIVE
+    if _HOST_AFFINITY_LIVE <= 0:
+        return
+    _HOST_AFFINITY_LIVE -= 1
+    if _HOST_AFFINITY_LIVE > 0 or _HOST_ORIG_CPUS is None:
+        return
+    orig = _HOST_ORIG_CPUS
+    orig_torch_threads = _HOST_ORIG_TORCH_THREADS
+    _HOST_ORIG_CPUS = None
+    _HOST_ORIG_TORCH_THREADS = None
+    _HOST_AFFINITY_THREADS = None
+    err = apply_process_affinity(orig)
+    if orig_torch_threads is not None:
+        torch.set_num_threads(orig_torch_threads)
+    if err is not None:
+        print(f" !! CPU MoE host affinity: could not restore original mask: {err}")
+    else:
+        print(f" -- CPU MoE host affinity: restored original mask (LPs {[enc & 0xFFFF for enc in orig]})")
 
 
 # memfd_create only ships in CPython when the interpreter was built against glibc >= 2.27; conda
@@ -379,7 +460,7 @@ def _win32_large_page_alloc(size: int, min_size: int):
             None, want, MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE)
         if addr or want <= floor:
             break
-        want = max(want >> 1, floor)
+        want = max(((want >> 1) // granularity) * granularity, floor)
     if not addr:
         return None
     buf = (ctypes.c_uint8 * want).from_address(addr)
@@ -390,15 +471,43 @@ def _win32_large_page_alloc(size: int, min_size: int):
     return buf
 
 
+def _fractional_native_subset(native, q, p, e):
+    """Native halfwords for planes[..., p::2, e::2], retaining the tile-prefix strides."""
+    # q is odd: the even plane/lane steps leave xor 1 entirely in the start index.
+    return native.as_strided(
+        native.shape[:-1] + ((q - p + 1) // 2, 4),
+        native.stride()[:-1] + (2, 2 * q),
+        native.storage_offset() + ((q * e + p) ^ 1))
+
+
 def _copy_repacked(dst, tensor, group, planar):
     """Copy a [k/16, n/16, 16K] trellis tensor into a same-shape view, applying the packed
     CPU layout (exl3_moe_cpu_swizzle_group / exl3_moe_cpu_planar_layout): tile (kt, nt) moves
-    to (nt/group, kt, nt%group), and with planar each tile's dwords are transposed -- dword w
-    to 8*(w%bits) + w/bits, i.e. the trailing (8, bits) dword dims swap (integer rates only,
-    where group is nonzero). One strided copy_; group 0 is a plain copy."""
+    to (nt/group, kt, nt%group). Integer planar tiles transpose dword w to 8*(w%bits) + w//bits.
+    Fractional planar tiles use Q = 2*bits+1 halfword planes, with chronological halfword j
+    packed at 8*(j%Q) + j//Q from native[j ^ 1] (no byte swap within a halfword).
+    Copies write directly into `dst` on the caller's CPU/CUDA stream, without a full-tensor
+    temporary. Group 0 is a plain copy."""
     tk, tn, ps = tensor.shape
     if not group:
         dst.copy_(tensor)
+    elif planar and ps % 16 == 8:
+        assert group == 2, "fractional planar layout requires group 2"
+        q = ps // 8
+        native = tensor.view(tk, tn // group, group, ps).permute(1, 0, 2, 3)
+        planes = dst.view(tn // group, tk, group, q, 8)
+        if q == 3 and dst.device.type == "cpu" and tensor.device.type == "cpu":
+            # Measurements favor six single-plane copies for 1.5-bit CPU-to-CPU.
+            # The even 2*q step keeps xor 1 in start, preserving the byte mapping
+            # in bounded four-halfword slices.
+            for p in range(q):
+                for e in range(2):
+                    start = (q * e + p) ^ 1
+                    planes[..., p, e::2].copy_(native[..., start::2 * q])
+        else:
+            for p in range(2):
+                for e in range(2):
+                    planes[..., p::2, e::2].copy_(_fractional_native_subset(native, q, p, e))
     elif planar:
         wd = ps // 2
         dst.view(torch.int32).view(tn // group, tk, group, wd // 8, 8).copy_(
@@ -410,10 +519,25 @@ def _copy_repacked(dst, tensor, group, planar):
 
 def _copy_unpacked(dst, packed, group, planar):
     """The inverse of _copy_repacked: a packed-layout [k/16, n/16, 16K] view back to native
-    tile order (and dword order) in `dst`"""
+    tile order (and integer dword / fractional halfword order) directly in `dst`.
+    Fractional native halfword h comes from packed[8*((h ^ 1)%Q) + (h ^ 1)//Q]."""
     tk, tn, ps = dst.shape
     if not group:
         dst.copy_(packed)
+    elif planar and ps % 16 == 8:
+        assert group == 2, "fractional planar layout requires group 2"
+        q = ps // 8
+        native = dst.view(tk, tn // group, group, ps)
+        planes = packed.view(tn // group, tk, group, q, 8).permute(1, 0, 2, 3, 4)
+        if q == 3 and dst.device.type == "cpu" and packed.device.type == "cpu":
+            for p in range(q):
+                for e in range(2):
+                    start = (q * e + p) ^ 1
+                    native[..., start::2 * q].copy_(planes[..., p, e::2])
+        else:
+            for p in range(2):
+                for e in range(2):
+                    _fractional_native_subset(native, q, p, e).copy_(planes[..., p::2, e::2])
     elif planar:
         wd = ps // 2
         dst.view(torch.int32).view(tk, tn // group, group, 8, wd // 8).copy_(
@@ -630,7 +754,8 @@ class _HugeArena:
         return dst.view(tensor.dtype).view(tensor.shape)
 
 
-def _moe_cpu_child_main(conn, model_dir, threads, stage_threads, pinned = False, huge = "", cpus = None):
+def _moe_cpu_child_main(conn, model_dir, threads, stage_threads, pinned = False, huge = "", cpus = None,
+                        pin_siblings = False):
     """
     Child entry point: receives ("layer", spec) messages, loading each layer's expert tensors
     (deferred, multithreaded) and acking, until ("start", shm_name, layout) switches it into the
@@ -655,6 +780,9 @@ def _moe_cpu_child_main(conn, model_dir, threads, stage_threads, pinned = False,
         err = apply_process_affinity(cpus)
         if err is not None:
             print(f" !! CPU MoE worker affinity: {err}; worker confined to the host's LPs")
+    if pin_siblings:
+        # A draft component's pool beside the main model's: share its physical cores, not its LPs
+        cext.exl3_moe_cpu_pool_pin_siblings()
 
     if os.name == "nt":
         # Hold 1 ms timer resolution for this process (per-process since Windows 10 2004): the
@@ -666,8 +794,12 @@ def _moe_cpu_child_main(conn, model_dir, threads, stage_threads, pinned = False,
             pass
 
     shm = None
+    t_entry = time.time()
     try:
         stc = SafetensorsCollection(model_dir)
+        if os.environ.get("EXL3_MOE_ARENA_DEBUG"):
+            print(f" -- worker: entered main at {t_entry:.3f}, checkpoint index ready at {time.time():.3f} "
+                  f"({time.time() - t_entry:.2f} s)", flush = True)
         cpu = torch.device("cpu")
         # Pinned mode: memfd-backed chunks, published to the parent as they are created
         arena = _HugeArena(shared = pinned, huge = huge, conn = conn if pinned else None)
@@ -684,7 +816,8 @@ def _moe_cpu_child_main(conn, model_dir, threads, stage_threads, pinned = False,
 
         # Repack the trellis copies into the packed layout the kernel tier wants for each
         # matrix's bitrate (exl3_moe_cpu_swizzle_group / exl3_moe_cpu_planar_layout; group 0
-        # keeps native order: scalar tier, half rates on AVX2, K8 on the AVX-512 tiers)
+        # keeps native order: scalar tier, half rates on AVX2 unless explicitly enabled,
+        # K8 on the AVX-512 tiers)
         swz = TUNING.swizzle
 
         def rehome_trellis(t):
@@ -737,13 +870,61 @@ def _moe_cpu_child_main(conn, model_dir, threads, stage_threads, pinned = False,
         # install, so the workers never observe a torn write
         layer_views = []
 
+        # The pipe is drained by its own thread into a queue: the parent registers layers as
+        # fast as it loads its own, and a send that had to wait for a child busy rehoming the
+        # previous layer would couple the two loads through the socket buffer
+        import queue
+        import threading
+        inbox = queue.Queue()
+        def receive():
+            while True:
+                try:
+                    m = conn.recv()
+                except EOFError:
+                    m = ("quit",)
+                inbox.put(m)
+                if m[0] == "quit":
+                    return
+        threading.Thread(target = receive, daemon = True).start()
+        # Rehoming one batch overlaps the deferred fetch of the next (the loader releases the
+        # GIL while its engine runs); a single worker thread keeps the arena writes in order
+        from concurrent.futures import ThreadPoolExecutor
+        rehome_pool = ThreadPoolExecutor(max_workers = 1)
+        debug = bool(os.environ.get("EXL3_MOE_ARENA_DEBUG"))
+        if debug:
+            print(f" -- worker: affinity {len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else '?'} cpus, "
+                  f"torch threads {torch.get_num_threads()}, loader stage threads {stage_threads}", flush = True)
         while True:
-            msg = conn.recv()
+            t_wait = time.perf_counter()
+            msg = inbox.get()
+            t_wait = time.perf_counter() - t_wait
+            if msg[0] == "tier":
+                req_tier, req_spec = msg[1], msg[2]
+                if req_tier == "auto":
+                    bk, bn, bK = req_spec if req_spec is not None else (2048, 1024, 4.0)
+                    tb0 = time.perf_counter()
+                    best, timings = cext.exl3_moe_cpu_benchmark_tiers(
+                        threads, int(bk), int(bn), float(bK), TUNING.swizzle, True
+                    )
+                    tb_ms = (time.perf_counter() - tb0) * 1000.0
+                    conn.send(("tier", best, timings, tb_ms))
+                elif req_tier:
+                    cext.exl3_moe_cpu_select_tier(req_tier)
+                continue
             if msg[0] == "layer":
+                t_layer = time.perf_counter()
                 spec = msg[1]
                 num_experts = len(spec["up_keys"])
                 batch = TUNING.load_batch_experts or num_experts
                 g, u, d, blocks, auxlocs = [], [], [], [], []
+                pending = None
+                def collect(fut):
+                    bg_, bu_, bd_, bb, ba = fut.result()
+                    g.extend(bg_)
+                    u.extend(bu_)
+                    d.extend(bd_)
+                    blocks.extend(bb)
+                    auxlocs.extend(ba)
                 for e0 in range(0, num_experts, batch):
                     sl = slice(e0, e0 + batch)
                     stc.begin_deferred_load()
@@ -752,28 +933,33 @@ def _moe_cpu_child_main(conn, model_dir, threads, stage_threads, pinned = False,
                     bd = fetch(spec["down_keys"][sl])
                     stc.end_deferred_load()
                     # Copy into the hugepage-backed arena now that the deferred reads have
-                    # actually populated these tensors; the loader tensors die with this batch
-                    bg, bu, bd, bb, ba = rehome_experts(bg, bu, bd)
-                    g += bg
-                    u += bu
-                    d += bd
-                    blocks += bb
-                    auxlocs += ba
+                    # actually populated these tensors; the loader tensors die with this batch.
+                    # The copy runs on the rehome thread while the next batch is fetched
+                    if pending is not None:
+                        collect(pending)
+                    pending = rehome_pool.submit(rehome_experts, bg, bu, bd)
+                if pending is not None:
+                    collect(pending)
                 cext.exl3_moe_cpu_make_layer(
                     [t[0] for t in g], [t[1] for t in g], [t[2] for t in g],
                     [t[0] for t in u], [t[1] for t in u], [t[2] for t in u],
                     [t[0] for t in d], [t[1] for t in d], [t[2] for t in d],
                     biases(g), biases(u), biases(d),
-                    spec["activation"], spec["act_limit"],
+                    spec["activation"], spec["act_limit"], spec["act_limit2"],
                     1 if swz else 0,
                 )
                 layer_views.append((g, u, d))
-                # Reclaim this layer's now-discarded loader tensors immediately (rehome_experts
-                # copied everything into the arena)
-                try:
-                    ctypes.CDLL(None).malloc_trim(0)
-                except Exception:
-                    pass
+                if debug:
+                    print(f" -- worker: layer {len(layer_views) - 1}: waited {t_wait * 1000:.0f} ms for the spec, "
+                          f"loaded in {(time.perf_counter() - t_layer) * 1000:.0f} ms, done at {time.time():.3f}", flush = True)
+                # Reclaim the discarded loader tensors (rehome_experts copied everything into the
+                # arena); every few layers rather than every layer, the trim itself takes a
+                # noticeable slice of a layer's load
+                if len(layer_views) % 4 == 3:
+                    try:
+                        ctypes.CDLL(None).malloc_trim(0)
+                    except Exception:
+                        pass
                 # The ack carries the expert block locations (only meaningful to a parent that
                 # maps the arena)
                 conn.send(("ok", blocks if pinned else None, auxlocs if pinned else None))
@@ -790,7 +976,8 @@ def _moe_cpu_child_main(conn, model_dir, threads, stage_threads, pinned = False,
 
         def install(li, ei, keys):
             """Replace expert ei of layer li with the checkpoint tensors at `keys` (one key
-            per projection, gate omitted for gateless layers), in place in the arena."""
+            per projection, gate omitted for gateless layers), in place in the arena using
+            the same packed representation as the initial rehome."""
             views = layer_views[li]
             projs = views if len(keys) == 3 else views[1:]
             for key, plist in zip(keys, projs):
@@ -831,10 +1018,7 @@ def _moe_cpu_child_main(conn, model_dir, threads, stage_threads, pinned = False,
         threading.Thread(target = arena.promote_hugepages, daemon = True).start()
 
         while True:
-            try:
-                msg = conn.recv()
-            except EOFError:
-                break
+            msg = inbox.get()
             if msg[0] == "install":
                 try:
                     install(msg[1], msg[2], msg[3])
@@ -881,7 +1065,49 @@ def _pinning_exhausted(e: Exception) -> bool:
     return "out of memory" in str(e).lower()
 
 
+def _pools_share_lps(hosts):
+    """Whether the main model's pool and the other components' would run on the same LPs: no SMT, fewer SMT siblings
+    than draft threads, or a main pool larger than the physical cores"""
+    text = hosts.get("text")
+    others = sum(host.threads for comp, host in hosts.items() if comp != "text")
+    return text is not None and others > 0 and \
+        (text.threads > TUNING.n_phys or others > TUNING.n_lps - TUNING.n_phys)
+
+
+# Hot polling trades busy cores for the wake-up of a napping worker. That wake-up is only slow enough to be worth the
+# trade on Windows; elsewhere a worker is back before polling would have saved anything
+HOT_POLLING = os.name == "nt"
+
+
+def set_moe_cpu_hot(config, text, draft):
+    """Hot polling of a config's CPU MoE workers across the MTP draft/verify handoff: `text` for the main model's,
+    `draft` for every other component's. Does nothing where hot polling is off (HOT_POLLING)"""
+    if not HOT_POLLING:
+        return
+    hosts = getattr(config, "moe_cpu_hosts", {})
+    if text and draft and _pools_share_lps(hosts):
+        # Two hot pools on the same LPs time-slice each other (2-3x slower steps): only the drafting one polls
+        text = False
+    for comp, host in hosts.items():
+        host.set_hot(text if comp == "text" else draft)
+
+
 class MoeCpuHost:
+
+    @classmethod
+    def for_config(cls, config):
+        """The worker host of this config's component (infer_params.moe_cpu_component), created
+        on first use and shared by every offloaded layer of the component"""
+        comp = getattr(config.infer_params, "moe_cpu_component", "text")
+        hosts = getattr(config, "moe_cpu_hosts", None)
+        if hosts is None:
+            hosts = {}
+            config.moe_cpu_hosts = hosts
+        host = hosts.get(comp)
+        if host is None:
+            host = cls(config)
+            hosts[comp] = host
+        return host
 
     def __init__(self, config):
         self.config = config
@@ -891,9 +1117,11 @@ class MoeCpuHost:
         self.live_layers = 0
         self.acked = 0
         self.started = False
+        self._affinity_counted = False
         self.shm = None
         self.proc = None
         self.conn = None
+        self._tier_synced = False
         self.seq = 0
         self.next_slot = 0
         self.slot_last_seq = [0] * MOE_MAX_SLOTS
@@ -903,6 +1131,7 @@ class MoeCpuHost:
         # draft_moe_cpu_threads for anything else (MTP head / draft model); falls back to the
         # tuning default (EXL3_MOE_CPU_THREADS env, else physical cores minus EXL3_MOE_HOST_CORES)
         comp = getattr(config.infer_params, "moe_cpu_component", "text")
+        self.component = comp
         cfg_threads = getattr(config.infer_params,
             "moe_cpu_threads" if comp == "text" else "draft_moe_cpu_threads", None)
         self.threads = cfg_threads or TUNING.threads
@@ -930,9 +1159,12 @@ class MoeCpuHost:
         # memory (WDDM and WSL2 budget the pinnable memory at about half of RAM) ends the pinning,
         # and experts in it and every later chunk stream through the staged path instead
         self.arena_registered = None
+        # The chunk the worker may still be writing: (index, size, name, mapping), page-locked
+        # once the next chunk appears or loading is done (see _attach_chunk)
+        self._arena_pending = None
         self.layer_blocks = []
         self.layer_auxloc = []
-        # Promote-on-miss transfers (see BlockSparseMLP_CPU._split_promote_step): per device a
+        # Promote-on-miss transfers (see block_sparse_mlp_cpu._split_promote_decide): per device a
         # stream of its own and two expert-sized staging buffers (packed and native order)
         self._promo = {}
         self.batch_recon = TUNING.stream_batch_recon
@@ -945,15 +1177,94 @@ class MoeCpuHost:
         self.proc = ctx.Process(
             target = _moe_cpu_child_main,
             args = (child_conn, self.model_dir, self.threads, self.stage_threads,
-                    self.pinned, TUNING.arena_huge if self.pinned else "", _HOST_ORIG_CPUS),
+                    self.pinned, TUNING.arena_huge if self.pinned else "", _HOST_ORIG_CPUS,
+                    self.component != "text"),
             daemon = True,
         )
         self.proc.start()
         child_conn.close()
+        # Parent -> child messages go through a queue and a sender thread: a layer spec is tens
+        # of KB, and a direct send would block the loading thread until the child's receiver
+        # takes it, which it only gets to do between its own loader calls
+        import queue
+        import threading
+        self._send_queue = queue.Queue()
+        def sender():
+            while True:
+                msg = self._send_queue.get()
+                if msg is None:
+                    return
+                try:
+                    self.conn.send(msg)
+                except Exception:
+                    return
+        self._sender = threading.Thread(target = sender, daemon = True)
+        self._sender.start()
         # Cleanupper fires at the end of the __main__ scope, before interpreter teardown breaks
         # the shm views and pipe machinery that shutdown() needs; PDEATHSIG in the child covers
         # the paths where no Python hook runs at all
         cleanupper.register_atexit(self.shutdown)
+
+    def _ensure_tier(self, bench_spec):
+        """Resolve and synchronize the active CPU kernel tier between parent and child worker
+        before the first layer is sent. Separated from _spawn() because model.py pre-spawns the
+        worker before any layer's dimensions or bitrate are known."""
+        global _RESOLVED_TIER, _RESOLVED_TIER_TIMINGS
+        if getattr(self, "_tier_synced", False):
+            return
+        tier_arg = _RESOLVED_TIER
+        if tier_arg is None:
+            mode = getattr(TUNING, "tier_mode", "heuristic")
+            if mode == "auto":
+                simd_tiers = [t for t in ext.exl3_moe_cpu_supported_tiers() if t != "scalar"]
+                if len(simd_tiers) >= 2:
+                    tier_arg = "auto"
+                else:
+                    tier_arg = ext.exl3_moe_cpu_active_tier()
+                    _RESOLVED_TIER = tier_arg
+            else:
+                if mode:
+                    try:
+                        ext.exl3_moe_cpu_select_tier(mode)
+                    except RuntimeError:
+                        # Unsupported/unrecognized EXL3_MOE_CPU_TIER already warned at extension
+                        # init and fell back to heuristic; keep the active fallback tier.
+                        pass
+                tier_arg = ext.exl3_moe_cpu_active_tier()
+                _RESOLVED_TIER = tier_arg
+
+        if tier_arg == "auto":
+            import time
+            self._send_queue.put(("tier", "auto", bench_spec))
+            timeout = float(os.environ.get("EXL3_MOE_CPU_START_TIMEOUT", "60"))
+            t0 = time.time()
+            while True:
+                if self.conn.poll(0.05):
+                    msg = self.conn.recv()
+                    if msg[0] == "err":
+                        raise RuntimeError(f"CPU MoE worker tier benchmark failed:\n{msg[1]}")
+                    if msg[0] == "tier":
+                        _RESOLVED_TIER = msg[1]
+                        _RESOLVED_TIER_TIMINGS = list(msg[2])
+                        tb_ms = msg[3] if len(msg) > 3 else (time.time() - t0) * 1000.0
+                        ext.exl3_moe_cpu_select_tier(_RESOLVED_TIER)
+                        if _RESOLVED_TIER_TIMINGS:
+                            bk, bn, bK = bench_spec if bench_spec is not None else (2048, 1024, 4.0)
+                            k_str = f"{bK:g}"
+                            summary = ", ".join(f"{name} {gbps:.1f}" for name, gbps in _RESOLVED_TIER_TIMINGS)
+                            disp = ext.exl3_moe_cpu_active_tier_display()
+                            print(f" -- CPU MoE tier benchmark ({int(bk)}x{int(bn)}, K={k_str}, {self.threads} threads, "
+                                  f"{tb_ms:.0f} ms): {summary} GB/s -> {disp}", flush = True)
+                        break
+                    raise RuntimeError(f"Unexpected message from CPU MoE worker during tier selection: {msg[0]!r}")
+                if not self.proc.is_alive():
+                    raise RuntimeError("CPU MoE worker process died during tier selection")
+                if time.time() - t0 > timeout:
+                    raise RuntimeError(
+                        f"CPU MoE worker tier benchmark timeout ({timeout:.0f} s; EXL3_MOE_CPU_START_TIMEOUT overrides)")
+        else:
+            self._send_queue.put(("tier", tier_arg, None))
+        self._tier_synced = True
 
     def _pump(self, timeout):
         """Receive one message from the child, surfacing errors and death"""
@@ -998,12 +1309,16 @@ class MoeCpuHost:
 
     def _attach_chunk(self, index, size, name):
         """Pinned arena: map arena chunk `index` (Linux: descriptor sent right after the
-        ("chunk", ...) message; Windows: section `name`) and page-lock it for DMA. Registration
-        is done here, per chunk as it appears during loading, so its cost overlaps the rest of
-        the load instead of stacking up at startup. Any failure closes the mapping before the
-        error leaves this frame."""
+        ("chunk", ...) message; Windows: section `name`) and page-lock the chunk before it. The
+        worker fills its chunks strictly in order, so a chunk is complete once its successor is
+        published; the last one is page-locked when loading is done (ensure_started). A chunk is
+        never page-locked while the worker writes it: on Windows the driver's per-page probe
+        rewrites each page's first byte, and a concurrent write there is lost. Registration still
+        overlaps the rest of the load. Any failure closes the mapping before the error leaves
+        this frame."""
         import mmap
         import socket
+        self._pin_pending_chunk()
         assert index == len(self.arena_maps), "arena chunk published out of order"
         if name is not None:
             # Opening by name fails loudly if the worker already dropped the section
@@ -1024,6 +1339,14 @@ class MoeCpuHost:
             self.arena_maps.append(None)
             self.arena_views.append(None)
             return
+        self._arena_pending = (index, size, name, m)
+
+    def _pin_pending_chunk(self):
+        """Page-lock the chunk published last (see _attach_chunk), once the worker has finished it"""
+        if self._arena_pending is None:
+            return
+        index, size, name, m = self._arena_pending
+        self._arena_pending = None
         view = None
         try:
             # count = size // 2: a section opened by name reports its page-rounded size, and
@@ -1055,7 +1378,7 @@ class MoeCpuHost:
                   flush = True)
 
     def register_layer(self, key, gate_keys, up_keys, down_keys, activation, act_limit, hi, ho, topk,
-                       proj_dims = None, aux = None, interm_fp32 = False):
+                       proj_dims = None, aux = None, interm_fp32 = False, act_limit2 = 0.0):
         if key in self.by_key:
             # Autosplit rollback retry: the child keeps its copy, reuse the index, but take
             # the re-fetched aux tensors: the retry runs on a different device, and the stored
@@ -1069,10 +1392,20 @@ class MoeCpuHost:
                 self.aux[idx] = aux
             return idx
         assert not self.started, "cannot register layers after the worker has started"
+        bench_spec = None
+        if proj_dims:
+            pd = proj_dims.get("u") or proj_dims.get("g") or proj_dims.get("d")
+            if pd:
+                bench_spec = (int(pd[0]), int(pd[1]), float(pd[2]))
+        if bench_spec is None:
+            bench_spec = (int(hi), max(128, int(ho)), 4.0)
         self._spawn()
+        self._ensure_tier(bench_spec)
         spec = dict(
             gate_keys = gate_keys, up_keys = up_keys, down_keys = down_keys,
-            activation = activation, act_limit = act_limit,
+            # activation: BlockSparseMLP.activation_fn_idx (0 silu, 1 gelu, 2 gateless relu2, 3 swiglu_oai,
+            # 5 swiglu_softcap, which takes act_limit for the gate and act_limit2 for the up projection)
+            activation = activation, act_limit = act_limit, act_limit2 = act_limit2,
             hi = hi, ho = ho, topk = topk,
             num_experts = len(up_keys),
             proj_dims = proj_dims,
@@ -1094,30 +1427,28 @@ class MoeCpuHost:
         self.by_key[key] = idx
         if aux is not None:
             self.aux[idx] = aux
-        self.conn.send(("layer", {k: v for k, v in spec.items() if k != "proj_dims"}))
+        self._send_queue.put(("layer", {k: v for k, v in spec.items() if k != "proj_dims"}))
         return idx
 
     def commit_module(self, module_key):
         """
-        Called by the loader after a top-level module has committed on the GPU side: block until
-        the child has loaded every layer registered under that module, keeping load progress
-        honest and the child at most one layer behind.
+        Called by the loader after a top-level module has committed on the GPU side: take whatever
+        the child has sent so far (acks, pinned-arena chunks, errors) without waiting for it. The
+        child loads behind the parent at its own pace and the parent only waits for it in
+        ensure_started, before the first forward; an error in the child still surfaces within a
+        module of happening
         """
-        if self.proc is None:
+        if self.proc is None or self.conn is None:
             return
-        idxs = [i for k, i in self.by_key.items()
-                if k == module_key or k.startswith(module_key + ".")]
-        if not idxs:
-            return
-        need = max(idxs) + 1
-        while self.acked < need:
-            self._pump(1.0)
+        while self.conn.poll(0):
+            self._pump(0)
 
     def ensure_started(self):
         if self.started or not self.specs:
             return
         while self.acked < len(self.specs):
             self._pump(1.0)
+        self._pin_pending_chunk()
 
         max_hi = max(s["hi"] for s in self.specs)
         max_ho = max(s["ho"] for s in self.specs)
@@ -1158,6 +1489,7 @@ class MoeCpuHost:
         u32 = np.frombuffer(self.shm.buf, dtype = np.uint32)
         self.v_quit = u32[0:1]
         self.v_pass_wake = u32[16:17]
+        self.v_hot = u32[17:18]
         self.v_abort = u32[32:33]
         self.v_ready = u32[48:49]
         self.v_jobs_tail = u32[64:65]
@@ -1210,7 +1542,7 @@ class MoeCpuHost:
         # Per-device CUDA state for the streamed-prefill path (copy stream, VRAM ring, events)
         self.sstate = {}
 
-        self.conn.send(("start", self.shm.name, self.layout))
+        self._send_queue.put(("start", self.shm.name, self.layout))
 
         import time
         t0 = time.time()
@@ -1228,13 +1560,10 @@ class MoeCpuHost:
         self.started = True
         self._flags_u32 = u32
         self._start_watchdog()
-        kern = "avx512-vbmi" if ext.exl3_moe_cpu_has_avx512_vbmi() else \
-               ("avx512-vnni" if ext.exl3_moe_cpu_has_avx512_vnni() else \
-               ("avx512-bw" if ext.exl3_moe_cpu_has_avx512_bw() else \
-               ("avx2" if ext.exl3_moe_cpu_has_avx2() else "scalar")))
+        kern = ext.exl3_moe_cpu_active_tier_display()
         print(f" -- CPU MoE worker started: {len(self.specs)} layers, {kern}, {self.threads} threads")
         # The worker was spawned before this and pins its own threads; keep the host off them
-        _apply_host_affinity(self.threads, TUNING.host_cores)
+        self._affinity_counted = _apply_host_affinity(self.threads, TUNING.host_cores)
 
     def _start_watchdog(self):
         """
@@ -1638,6 +1967,10 @@ class MoeCpuHost:
             gf = g.float().clamp(max = lim)
             uf = u.float().clamp(-lim, lim)
             return ((uf + 1.0) * gf * torch.sigmoid(1.702 * gf)).half()
+        if act == 5:
+            a = torch.empty(g.shape, dtype = torch.half, device = g.device)
+            ext.softcap_swiglu_mul(g, u, a, spec["act_limit"], spec["act_limit2"])
+            return a
         uf = torch.nn.functional.relu(u.float())
         return (uf * uf).half()
 
@@ -1647,8 +1980,16 @@ class MoeCpuHost:
     # the GPU slot tensors and its arena block by DMA on a side stream: no checkpoint read, no
     # worker message, no quiesce. The arena holds the bytes in the CPU tier's packed layout
     # (_stream_layout), the GPU slots in native order, so a transfer repacks through the staging
-    # buffers with the same strided copies the child loader uses. The caller orders the transfers
-    # against the compute streams (BlockSparseMLP_CPU._split_promote_step).
+    # buffers with the same bounded strided copies the child loader uses, including fractional
+    # halfword planes. The caller orders the transfers against the compute streams
+    # (block_sparse_mlp_cpu._split_promote_decide).
+
+    def set_hot(self, hot):
+        """Keep the worker polling between passes (the next one is a draft/verify handoff away, sooner than a nap's
+        wake-up), or let it nap again"""
+        if self.started:
+            self.v_hot[0] = 1 if hot else 0
+
 
     def promote_ready(self, layer_idx, cpu_local):
         """Whether worker expert `cpu_local` of `layer_idx` can be moved by DMA: the arena is
@@ -1677,6 +2018,12 @@ class MoeCpuHost:
 
     def promo_stream(self, device):
         return self._promo_state(device)["stream"]
+
+
+    def promo_drain(self):
+        """Wait for the in-flight promote-on-miss transfers, ahead of releasing the GPU slots and arena pages they write"""
+        for P in self._promo.values():
+            P["stream"].synchronize()
 
 
     def _promo_parts(self, layer_idx, linears):
@@ -1785,57 +2132,178 @@ class MoeCpuHost:
         checkpoint tensors at `keys` (per-projection prefixes, gate first when gated). The
         caller must have quiesced (full stream sync => job ring drained, worker idle) before
         calling; blocks until the child acks the in-place arena copy."""
-        self.conn.send(("install", layer_idx, local_idx, keys))
+        self._send_queue.put(("install", layer_idx, local_idx, keys))
         msg = self.conn.recv()
         if msg[0] != "ok":
             raise RuntimeError(f"CPU MoE worker expert install failed: {msg[1] if len(msg) > 1 else msg}")
 
-    def submit_prefill(self, layer_idx, y, selected_experts, routing_weights):
+    def _coalesced_h2d_arena(self, raw, batch, blocks, exp_b):
+        """Issue true async H2D DMAs out of the cudaHostRegister'd arena on the current
+        stream (copy_stream). PyTorch tensor.copy_(non_blocking=True) does not recognise
+        externally registered memory as pinned and falls back to synchronous pageable
+        staging copies (amplifying single-channel RAM traffic 3x). Adjacent experts in the
+        same arena chunk with contiguous offsets are coalesced into one cudaMemcpyAsync."""
+        raw_base = raw.data_ptr()
+        n = len(batch)
+        bi = 0
+        while bi < n:
+            ci, off = blocks[batch[bi]]
+            run_bi = bi
+            run_off = off
+            run_len = 1
+            while bi + run_len < n:
+                ci2, off2 = blocks[batch[bi + run_len]]
+                if ci2 == ci and off2 == run_off + run_len * exp_b:
+                    run_len += 1
+                else:
+                    break
+            src_ptr = self.arena_views[ci].data_ptr() + run_off
+            dst_ptr = raw_base + run_bi * exp_b
+            ext.cuda_memcpy_async(dst_ptr, src_ptr, run_len * exp_b, 1)
+            bi += run_len
+
+    def _order_streamed_experts(self, streamed, counts_h, fused_t):
+        """Group streamed experts by execution tier (heavy recon, mid m_tile=64, small)
+        while preserving ascending worker-slot order inside each tier so physically
+        adjacent experts in the arena still coalesce into larger H2D DMAs."""
+        if not fused_t:
+            return sorted(streamed)
+        heavy = []
+        mid64 = []
+        small = []
+        for e in streamed:
+            c = counts_h[e]
+            if c > fused_t:
+                heavy.append(e)
+            elif c > 32:
+                mid64.append(e)
+            else:
+                small.append(e)
+        heavy.sort()
+        mid64.sort()
+        small.sort()
+        return heavy + mid64 + small
+
+    def _enqueue_stream_batch_dma(self, layer_idx, batch, st, spec, y_device, blocks, pinned_chunks,
+                                  exp_b, gb, ub, pd, layout, restore, abort):
+        """Enqueue one batch's H2D DMA + optional unswizzle on copy_stream and return its wslot."""
+        copy_stream = st["copy_stream"]
+        ws = self.next_wslot
+        self.next_wslot = (self.next_wslot + 1) % self.num_wslots
+        self.wseq += 1
+        seq = self.wseq
+
+        if blocks is not None and (pinned_chunks is None or all(blocks[e][0] < pinned_chunks for e in batch)):
+            with torch.cuda.stream(copy_stream):
+                if st["wslot_used"][ws]:
+                    copy_stream.wait_event(st["wconsumed_ev"][ws])
+                raw = st["vram_slots"][ws]
+                self._coalesced_h2d_arena(raw, batch, blocks, exp_b)
+        else:
+            stail = int(self.v_stage_tail[0])
+            while stail - int(self.v_stage_head[0]) >= MOE_STAGE_RING - 2:
+                import time
+                if self.v_abort[0] or not self.proc.is_alive():
+                    raise RuntimeError("CPU MoE worker failed (stage ring stall)")
+                time.sleep(0.0002)
+            job = self.v_stage_jobs[stail % MOE_STAGE_RING]
+            _set_job_seq(job, seq)
+            job[1] = layer_idx
+            job[2] = len(batch)
+            job[3] = 0
+            job[4] = ws
+            job[5] = 1    # MOE_JOB_KIND_STAGE
+            job[6] = self.wslot_prev_seq[ws] & 0xFFFFFFFF
+            for bi, e in enumerate(batch):
+                job[7 + bi] = e
+            self.v_stage_tail[0] = stail + 1
+            self.wslot_prev_seq[ws] = seq
+
+            nbytes = len(batch) * exp_b
+            with torch.cuda.stream(copy_stream):
+                if st["wslot_used"][ws]:
+                    copy_stream.wait_event(st["wconsumed_ev"][ws])
+                ext.exl3_moe_flag_wait(self.stage_done_addr[ws], seq, abort)
+                ext.cuda_memcpy_async(st["vram_slots"][ws].data_ptr(), self.wviews[ws].data_ptr(), nbytes, 1)
+                ext.exl3_moe_flag_write(self.pinned_free_addr[ws], seq)
+
+        if restore and st["native_slots"] is None:
+            st["native_slots"] = self._device_buffers(y_device, spec)["native_slots"]
+            copy_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(copy_stream):
+            if restore:
+                for pi, (name, off) in enumerate((("g", 0), ("u", gb), ("d", gb + ub))):
+                    if not pd.get(name):
+                        continue
+                    k, n, K = pd[name]
+                    ext.moe_unswizzle_trellis(
+                        st["vram_slots"][ws], st["native_slots"][ws], len(batch), exp_b, off,
+                        k // 16, n // 16, K, layout[pi][0], layout[pi][1])
+            st["wready_ev"][ws].record(copy_stream)
+        st["wslot_used"][ws] = True
+        return ws
+
+    def submit_prefill(self, layer_idx, y, selected_experts, routing_weights, precomputed_counts = None):
         """
-        Split the routed-expert workload by per-expert token count: hot experts (count >=
-        stream_t) have their weights staged by the worker, DMA'd through the pinned ring to a
-        small VRAM ring on a copy stream, and computed on the GPU via the reconstruct path,
-        while the cold tail runs on the CPU, compressed to the rows that still have at least one
-        unmasked assignment. Tail jobs are issued before the streamed batches and collected
-        after them, so the CPU works the tail while the GPU streams. Falls back to the plain CPU
-        path when nothing qualifies.
+        Split the routed-expert workload by per-expert token count (synchronous single-call wrapper).
+        """
+        partial, pending = self.begin_prefill(
+            layer_idx, y, selected_experts, routing_weights,
+            precomputed_counts = precomputed_counts, defer_compute = False)
+        if pending is not None:
+            return self.finish_prefill(pending)
+        return partial
+
+    def begin_prefill(self, layer_idx, y, selected_experts, routing_weights,
+                      precomputed_counts = None, defer_compute = True):
+        """
+        Two-phase prefill helper. When `defer_compute=True` and streamed experts exist,
+        launches the CPU tail (if any) plus the first `num_wslots` batches of async H2D DMA +
+        unswizzle on copy_stream and returns `(None, state)` immediately so the caller's
+        GPU-resident experts overlap the initial H2D latency. Call `finish_prefill(state)`
+        after GPU-resident work completes to consume all streamed batches and collect tail.
         """
         spec = self.specs[layer_idx]
         rows = y.shape[0]
         if (rows < self.stream_min_rows or spec.get("expert_bytes") is None
                 or spec["expert_bytes"] > self.wslot_size or layer_idx not in self.aux):
-            return self.submit(layer_idx, y, selected_experts, routing_weights)
+            return self.submit(layer_idx, y, selected_experts, routing_weights), None
 
         with torch.cuda.device(y.device):
             st = self._ensure_stream_state(y.device)
             E = spec["num_experts"]
             flat = selected_experts.reshape(-1)
-            # Shifted histogram so any -1 sentinels land in bin 0 instead of polluting expert 0.
-            # scatter_add, not torch.bincount: bincount hides two blocking min/max reductions
-            # (negative-input validation and output sizing), leaving the tolist below as the only
-            # sync before the tail-row compression
-            shifted = flat + 1
-            counts1 = torch.zeros(E + 1, dtype = torch.long, device = flat.device)
-            counts1.scatter_add_(0, shifted, torch.ones_like(shifted))
-            counts1_h = counts1.tolist()
-            neg, counts_h = counts1_h[0], counts1_h[1:]
+            if precomputed_counts is not None:
+                neg, counts_h = precomputed_counts
+                shifted = None
+            else:
+                shifted = flat + 1
+                counts1 = torch.zeros(E + 1, dtype = torch.long, device = flat.device)
+                counts1.scatter_add_(0, shifted, torch.ones_like(shifted))
+                counts1_h = counts1.tolist()
+                neg, counts_h = counts1_h[0], counts1_h[1:]
             streamed = [e for e in range(E) if counts_h[e] >= st["stream_t"]]
+            total_cpu = sum(counts_h)
+            n_str = sum(counts_h[e] for e in streamed)
             if TUNING.stream_debug:
-                n_str = sum(counts_h[e] for e in streamed)
                 print(f" -- stream L{layer_idx}: rows {rows}, streamed experts "
-                      f"{len(streamed)}/{E}, assignments {n_str}/{sum(counts_h)}")
+                      f"{len(streamed)}/{E}, assignments {n_str}/{total_cpu}")
             if not streamed:
-                return self.submit(layer_idx, y, selected_experts, routing_weights)
-            return self._submit_prefill_streamed(
+                return self.submit(layer_idx, y, selected_experts, routing_weights), None
+
+            state = self._prepare_prefill_streamed(
                 layer_idx, y, selected_experts, routing_weights, spec, streamed, st,
-                counts_h, flat, shifted, neg)
+                counts_h, flat, shifted, neg, total_cpu - n_str)
+            if not defer_compute:
+                return self.finish_prefill(state), None
+            return None, state
 
     def _stream_fused_t(self, spec, aux, h):
         """Fused-kernel row capacity for a streamed layer, 0 when the layer isn't eligible
-        (same rule as support_fused on the GPU side: silu/gelu gated or relu2 gateless, no
-        per-expert biases, no padded dims)"""
+        (same rule as support_fused on the GPU side: silu/gelu/swiglu_softcap gated or relu2
+        gateless, no per-expert biases, no padded dims)"""
         return TUNING.stream_fused_t if (
-            spec["activation"] in (0, 1, 2) and spec["hi"] == h and spec["ho"] == h
+            spec["activation"] in (0, 1, 2, 5) and spec["hi"] == h and spec["ho"] == h
             and not any(aux.get(b) is not None for b in ("bias_g", "bias_u", "bias_d"))
         ) else 0
 
@@ -1853,7 +2321,8 @@ class MoeCpuHost:
                       for p in (("g", "u", "d") if gated else ("u", "d"))}
             recon = BatchReconLayer(
                 pd.get("g"), pd["u"], pd["d"], (False, True), (False, True), (False, True),
-                spec["activation"], spec["act_limit"], device, scales)
+                spec["activation"], spec["act_limit"], device, scales,
+                act_limit2 = spec["act_limit2"])
             st["recon"][layer_idx] = recon
         return recon
 
@@ -1897,26 +2366,23 @@ class MoeCpuHost:
             if self._stream_fused_t(spec, aux, h):
                 self._stream_fused_bufs(bufs, spec, device)
             recon = self._stream_recon_layer(bufs, layer_idx, spec, aux, device)
+        dq_sub = int(os.environ.get("EXL3_PREFILL_SUB_CHUNK", "4096"))
         r = min(rows, A)
-        per_expert = r * (hi * 2 + n * 2 * (2 if gated else 1) + h * 4)
+        if dq_sub > 0:
+            r = min(r, dq_sub)
+        isz = 4 if spec.get("interm_fp32") else 2
+        per_expert = r * (hi * 2 + n * isz * (2 if gated else 1) + (n * 2 if isz == 4 else 0) + h * 4)
         batched = recon.worst_case_bytes(A, slot_mode = False) if recon is not None else 0
         return fixed, max(per_expert, batched)
 
-    def _submit_prefill_streamed(self, layer_idx, y, selected_experts, routing_weights, spec,
-                                 streamed, st, counts_h, flat, shifted, neg):
-        from ..modules.moe_batch_recon import plan_groups
+    def _prepare_prefill_streamed(self, layer_idx, y, selected_experts, routing_weights, spec,
+                                  streamed, st, counts_h, flat, shifted, neg, tail_assign):
         rows = y.shape[0]
         h = y.shape[1]
         E = spec["num_experts"]
         topk = selected_experts.shape[1]
-        # One spare row: the batched reconstruct tier's padding sink (never read back)
-        out_ext = torch.zeros((rows + 1, h), dtype = torch.float, device = y.device)
-        out = out_ext[:rows]
 
-        # Group assignments by expert once: every expert's token segment is then a slice at
-        # host-known prefix offsets. Anything per-expert/per-batch from here on is sync-free —
-        # per-expert nonzero() would pin the host to the stream position and collapse the
-        # copy-stream lookahead into lockstep with compute
+        # Group assignments by expert once on compute stream (sync-free)
         order = torch.argsort(flat)
         token_sorted = torch.div(order, topk, rounding_mode = "floor")
         weight_sorted = routing_weights.reshape(-1).index_select(0, order)
@@ -1924,25 +2390,28 @@ class MoeCpuHost:
         for c in counts_h:
             offs.append(offs[-1] + c)
 
-        # CPU tail: mask streamed assignments, then compress to rows that still carry work (a
-        # nearly-fully-streamed layer otherwise pays a full cap_rows-chunked pass of no-ops).
-        # Issue only; the waits and readbacks come after the streamed batches are enqueued.
-        # The streamed table is built host-side and indexed with the shifted ids (entry 0 is the
-        # -1 sentinel, always False), replacing the index_put/clamp/compare/and kernel chain
-        table = np.zeros(E + 1, dtype = np.bool_)
-        for e in streamed:
-            table[e + 1] = True
-        smask1 = host_to_device(torch.from_numpy(table), y.device)
-        is_streamed = smask1.index_select(0, shifted)
-        sel_tail = flat.masked_fill(is_streamed, -1).view(rows, topk)
-        tidx = (sel_tail >= 0).any(dim = 1).nonzero(as_tuple = True)[0]
-        n_tail = tidx.shape[0]
+        # CPU tail: skip the entire mask + nonzero() stream sync when host already knows
+        # every CPU assignment was promoted to the streamed GPU path (common at chunk=4096)
         tail_jobs = None
-        if n_tail:
-            out_t = torch.empty((n_tail, h), dtype = torch.float, device = y.device)
-            tail_jobs, rtmp = self._issue_compute(
-                layer_idx, y.index_select(0, tidx), sel_tail.index_select(0, tidx),
-                routing_weights.index_select(0, tidx), spec, out_t, h)
+        tidx = None
+        out_t = None
+        rtmp = None
+        if tail_assign > 0:
+            if shifted is None:
+                shifted = flat + 1
+            table = np.zeros(E + 1, dtype = np.bool_)
+            for e in streamed:
+                table[e + 1] = True
+            smask1 = host_to_device(torch.from_numpy(table), y.device)
+            is_streamed = smask1.index_select(0, shifted)
+            sel_tail = flat.masked_fill(is_streamed, -1).view(rows, topk)
+            tidx = (sel_tail >= 0).any(dim = 1).nonzero(as_tuple = True)[0]
+            n_tail = tidx.shape[0]
+            if n_tail:
+                out_t = torch.empty((n_tail, h), dtype = torch.float, device = y.device)
+                tail_jobs, rtmp = self._issue_compute(
+                    layer_idx, y.index_select(0, tidx), sel_tail.index_select(0, tidx),
+                    routing_weights.index_select(0, tidx), spec, out_t, h)
 
         aux = self.aux[layer_idx]
         pd = spec["proj_dims"]
@@ -1951,241 +2420,238 @@ class MoeCpuHost:
         per_slot = min(self.wslot_size // exp_b, self.batch_experts)
         gated = pd.get("g") is not None
         abort = self.gpu_base_ptr + 128
-        copy_stream = st["copy_stream"]
-        # Pinned arena: per-expert (chunk, offset) of the DMA source; None = staged path. Experts
-        # in chunks past the registered ones (see _attach_chunk) go through the staged path too,
-        # decided per batch below
         blocks = self.layer_blocks[layer_idx] if self.pinned else None
         pinned_chunks = self.arena_registered
-
-        # Packed-layout policy of this layer's projections (see _stream_layout): packed bytes
-        # are restored to native order after the DMA, so the kernels below always see native
         layout, restore = self._stream_layout(spec)
 
-        # Mid-tier experts (count <= fused_t) run through the fused MoE kernel per staged batch;
-        # experts too hot for the temp buffers take the per-expert reconstruct path. Same
-        # eligibility as support_fused on the GPU side: mul1 (given), silu/gelu gated or relu2
-        # gateless, no per-expert biases, no padded dims
         fused_t = self._stream_fused_t(spec, aux, h)
-        recon = self._stream_recon_layer(st, layer_idx, spec, aux, y.device)
-        recon_ctx = None
-        fbufs = None
-        if fused_t and any(counts_h[e] <= fused_t for e in streamed):
-            fbufs = self._stream_fused_bufs(st, spec, y.device)
+        ordered_streamed = self._order_streamed_experts(streamed, counts_h, fused_t)
+        batches = [ordered_streamed[i0 : i0 + per_slot]
+                   for i0 in range(0, len(ordered_streamed), per_slot)]
 
-        for i0 in range(0, len(streamed), per_slot):
-            batch = streamed[i0:i0 + per_slot]
-            ws = self.next_wslot
-            self.next_wslot = (self.next_wslot + 1) % self.num_wslots
-            self.wseq += 1
-            seq = self.wseq
+        # Prefetch up to `num_wslots` initial batches onto copy_stream immediately so H2D DMA
+        # overlaps the caller's GPU-resident expert compute
+        prefetched_ws = []
+        n_prefetch = min(len(batches), self.num_wslots)
+        for bi in range(n_prefetch):
+            ws = self._enqueue_stream_batch_dma(
+                layer_idx, batches[bi], st, spec, y.device, blocks, pinned_chunks,
+                exp_b, gb, ub, pd, layout, restore, abort)
+            prefetched_ws.append(ws)
 
-            if blocks is not None and (pinned_chunks is None or all(blocks[e][0] < pinned_chunks for e in batch)):
-                # Pinned arena: DMA each expert's contiguous block straight out of the
-                # registered arena mapping on the copy stream (no worker involvement, the
-                # stager thread stays idle)
-                with torch.cuda.stream(copy_stream):
-                    if st["wslot_used"][ws]:
-                        copy_stream.wait_event(st["wconsumed_ev"][ws])
-                    raw = st["vram_slots"][ws]
-                    for bi, e in enumerate(batch):
-                        ci, off = blocks[e]
-                        raw[bi * exp_b // 2 : (bi + 1) * exp_b // 2].copy_(
-                            self.arena_views[ci][off // 2 : (off + exp_b) // 2],
-                            non_blocking = True)
-            else:
-                # Stage job: its own ring, consumed by the worker's dedicated stager thread, so
-                # the weight memcpys overlap the compute pool's work on the tail
-                stail = int(self.v_stage_tail[0])
-                while stail - int(self.v_stage_head[0]) >= MOE_STAGE_RING - 2:
-                    import time
-                    if self.v_abort[0] or not self.proc.is_alive():
-                        raise RuntimeError("CPU MoE worker failed (stage ring stall)")
-                    time.sleep(0.0002)
-                job = self.v_stage_jobs[stail % MOE_STAGE_RING]
-                _set_job_seq(job, seq)
-                job[1] = layer_idx
-                job[2] = len(batch)
-                job[3] = 0
-                job[4] = ws
-                job[5] = 1    # MOE_JOB_KIND_STAGE
-                job[6] = self.wslot_prev_seq[ws] & 0xFFFFFFFF   # compared cyclically by the worker
-                for bi, e in enumerate(batch):
-                    job[7 + bi] = e
-                self.v_stage_tail[0] = stail + 1
-                self.wslot_prev_seq[ws] = seq
+        return dict(
+            layer_idx = layer_idx, y = y, spec = spec, st = st, counts_h = counts_h,
+            token_sorted = token_sorted, weight_sorted = weight_sorted, offs = offs,
+            tail_jobs = tail_jobs, tidx = tidx, out_t = out_t, rtmp = rtmp,
+            aux = aux, pd = pd, gb = gb, ub = ub, db = db, exp_b = exp_b,
+            gated = gated, abort = abort, blocks = blocks, pinned_chunks = pinned_chunks,
+            layout = layout, restore = restore, fused_t = fused_t,
+            batches = batches, prefetched_ws = prefetched_ws, next_enqueue = n_prefetch,
+        )
 
-                used = (len(batch) * exp_b) // 2
-                with torch.cuda.stream(copy_stream):
-                    if st["wslot_used"][ws]:
-                        copy_stream.wait_event(st["wconsumed_ev"][ws])
-                    ext.exl3_moe_flag_wait(self.stage_done_addr[ws], seq, abort)
-                    st["vram_slots"][ws][:used].copy_(self.wviews[ws][:used], non_blocking = True)
-                    ext.exl3_moe_flag_write(self.pinned_free_addr[ws], seq)
+    def finish_prefill(self, state, out_ext = None):
+        """Phase 2 of overlapped streamed prefill. When `out_ext` ((rows + 1, h) fp32) is
+        provided, accumulates directly into it instead of allocating a separate output buffer."""
+        from ..modules.moe_batch_recon import RECON_ROWS
+        layer_idx = state["layer_idx"]
+        y = state["y"]
+        spec = state["spec"]
+        st = state["st"]
+        counts_h = state["counts_h"]
+        token_sorted = state["token_sorted"]
+        weight_sorted = state["weight_sorted"]
+        offs = state["offs"]
+        tail_jobs = state["tail_jobs"]
+        tidx = state["tidx"]
+        out_t = state["out_t"]
+        rtmp = state["rtmp"]
+        aux = state["aux"]
+        pd = state["pd"]
+        gb, ub = state["gb"], state["ub"]
+        exp_b = state["exp_b"]
+        gated = state["gated"]
+        abort = state["abort"]
+        blocks = state["blocks"]
+        pinned_chunks = state["pinned_chunks"]
+        layout = state["layout"]
+        restore = state["restore"]
+        fused_t = state["fused_t"]
+        batches = state["batches"]
+        ws_queue = state["prefetched_ws"]
+        next_enq = state["next_enqueue"]
 
-            if restore and st["native_slots"] is None:
-                # First batch on this device that needs native-order bytes: adopt the ring the
-                # measured load allocated, or allocate it now (manual loads) on the compute
-                # stream. The caching allocator ties the block to the stream it was carved on,
-                # so the copy stream's first write into it is ordered after that stream
-                st["native_slots"] = self._device_buffers(y.device, spec)["native_slots"]
-                copy_stream.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(copy_stream):
-                if restore:
-                    # Restore the native tile order on the copy stream, one launch per
-                    # projection over the whole batch (group-0 projections in an otherwise
-                    # packed layer take the plain-copy path in the same kernel)
-                    for pi, (name, off) in enumerate((("g", 0), ("u", gb), ("d", gb + ub))):
-                        if not pd.get(name):
+        rows = y.shape[0]
+        h = y.shape[1]
+
+        with torch.cuda.device(y.device):
+            # Reuse caller's fhs_ext when provided (eliminates duplicate out_ext + out-of-place add);
+            # otherwise allocate only now (after GPU-resident scratch has been freed)
+            if (
+                out_ext is None or out_ext.shape != (rows + 1, h) or
+                out_ext.dtype != torch.float or out_ext.device != y.device
+            ):
+                out_ext = torch.zeros((rows + 1, h), dtype = torch.float, device = y.device)
+            out = out_ext[:rows]
+            recon = self._stream_recon_layer(st, layer_idx, spec, aux, y.device)
+            recon_ctx = None
+            fbufs = None
+            if fused_t and any(counts_h[e] <= fused_t for b in batches for e in b):
+                fbufs = self._stream_fused_bufs(st, spec, y.device)
+
+            for bidx, batch in enumerate(batches):
+                ws = ws_queue[bidx]
+                torch.cuda.current_stream().wait_event(st["wready_ev"][ws])
+                vslot = st["native_slots"][ws] if restore else st["vram_slots"][ws]
+                per_e = [(bi, e, token_sorted[offs[e] : offs[e] + counts_h[e]],
+                          weight_sorted[offs[e] : offs[e] + counts_h[e]])
+                         for bi, e in enumerate(batch)]
+
+                n_fused = sum(1 for _, e, _, _ in per_e if counts_h[e] <= fused_t) if fused_t else 0
+                if TUNING.stream_debug:
+                    print(f" --   batch L{layer_idx} ws{ws}: {len(batch)} experts, fused_t {fused_t}, "
+                          f"n_fused {n_fused}, counts {[counts_h[e] for e in batch]}")
+                if n_fused:
+                    base = vslot.data_ptr()
+                    tbl = [[] for _ in range(9)]
+                    for bi, e, _, _ in per_e:
+                        bb = bi * exp_b
+                        if gated:
+                            tbl[0].append(base + bb)
+                            tbl[1].append(aux["suh_g"][e].data_ptr())
+                            tbl[2].append(aux["svh_g"][e].data_ptr())
+                        tbl[3].append(base + bb + gb)
+                        tbl[4].append(aux["suh_u"][e].data_ptr())
+                        tbl[5].append(aux["svh_u"][e].data_ptr())
+                        tbl[6].append(base + bb + gb + ub)
+                        tbl[7].append(aux["suh_d"][e].data_ptr())
+                        tbl[8].append(aux["svh_d"][e].data_ptr())
+                    if not gated:
+                        for i in (0, 1, 2):
+                            tbl[i] = tbl[i + 3]
+                    tblt = host_to_device(torch.tensor(tbl, dtype = torch.int64), y.device)
+                    batch_counts = [counts_h[e] for _, e, _, _ in per_e]
+                    ec = host_to_device(torch.tensor(batch_counts + [0], dtype = torch.long), y.device)
+                    tok = torch.cat([seg for _, _, seg, _ in per_e])
+                    wts = torch.cat([wseg for _, _, _, wseg in per_e]).half()
+                    Ku, Kd = pd["u"][2], pd["d"][2]
+                    Kg = pd["g"][2] if gated else Ku
+                    fc = [c for c in batch_counts if c <= fused_t]
+                    t1 = sum(1 for c in fc if 16 < c <= 32)
+                    t2 = sum(1 for c in fc if c > 32)
+                    tiers = [(t2, 33, fused_t, 64), (t1, 17, 32, 32), (len(fc) - t1 - t2, 1, 16, 16)] \
+                        if TUNING.mtile and (t1 or t2) else [(n_fused, 1, fused_t, 16)]
+                    for n_act, lo, hi, mt in tiers:
+                        if not n_act:
                             continue
-                        k, n, K = pd[name]
-                        ext.moe_unswizzle_trellis(
-                            st["vram_slots"][ws], st["native_slots"][ws], len(batch), exp_b, off,
-                            k // 16, n // 16, K, layout[pi][0], layout[pi][1])
-                st["wready_ev"][ws].record(copy_stream)
-            st["wslot_used"][ws] = True
+                        ord_t = None
+                        if mt == 64 and n_act > 1:
+                            # Schedule heaviest experts first across SMs to avoid tail wave imbalance
+                            ord_idx = [bi for bi, c in enumerate(batch_counts) if lo <= c <= hi]
+                            ord_idx.sort(key = lambda bi: -batch_counts[bi])
+                            ord_t = host_to_device(torch.tensor(ord_idx, dtype = torch.int32), y.device)
+                        ext.exl3_moe(
+                            y, out, ec, tok, wts,
+                            fbufs[0], fbufs[1], fbufs[2], fbufs[3],
+                            spec["activation"], Kg, Ku, Kd,
+                            tblt[0], tblt[1], tblt[2], tblt[3], tblt[4], tblt[5],
+                            tblt[6], tblt[7], tblt[8],
+                            False, True, False, True, False, True,
+                            float(spec["act_limit"] or 0.0), float(spec["act_limit2"] or 0.0),
+                            n_act, None, None, lo, hi, mt, ord_t
+                        )
 
-            # Compute the batch on the current stream once the DMA lands
-            torch.cuda.current_stream().wait_event(st["wready_ev"][ws])
-            vslot = st["native_slots"][ws] if restore else st["vram_slots"][ws]
-            per_e = [(bi, e, token_sorted[offs[e] : offs[e] + counts_h[e]],
-                      weight_sorted[offs[e] : offs[e] + counts_h[e]])
-                     for bi, e in enumerate(batch)]
-
-            # Mid tier: one fused kernel over the batch's cooler experts. Heavy experts stay in
-            # the descriptor (the kernel skips counts above the temp-row capacity) so the
-            # token_sorted segments line up with expert_count
-            n_fused = sum(1 for _, e, _, _ in per_e if counts_h[e] <= fused_t) if fused_t else 0
-            if TUNING.stream_debug:
-                print(f" --   batch L{layer_idx} ws{ws}: {len(batch)} experts, fused_t {fused_t}, "
-                      f"n_fused {n_fused}, counts {[counts_h[e] for e in batch]}")
-            if n_fused:
-                base = vslot.data_ptr()
-                tbl = [[] for _ in range(9)]
-                for bi, e, _, _ in per_e:
-                    bb = bi * exp_b
-                    if gated:
-                        tbl[0].append(base + bb)
-                        tbl[1].append(aux["suh_g"][e].data_ptr())
-                        tbl[2].append(aux["svh_g"][e].data_ptr())
-                    tbl[3].append(base + bb + gb)
-                    tbl[4].append(aux["suh_u"][e].data_ptr())
-                    tbl[5].append(aux["svh_u"][e].data_ptr())
-                    tbl[6].append(base + bb + gb + ub)
-                    tbl[7].append(aux["suh_d"][e].data_ptr())
-                    tbl[8].append(aux["svh_d"][e].data_ptr())
-                if not gated:
-                    # Placeholder gate tables, never dereferenced (gate GEMM is skipped)
-                    for i in (0, 1, 2):
-                        tbl[i] = tbl[i + 3]
-                tblt = host_to_device(torch.tensor(tbl, dtype = torch.int64), y.device)
-                ec = host_to_device(torch.tensor([counts_h[e] for _, e, _, _ in per_e] + [0], dtype = torch.long), y.device)
-                tok = torch.cat([seg for _, _, seg, _ in per_e])
-                wts = torch.cat([wseg for _, _, _, wseg in per_e]).half()
-                Ku, Kd = pd["u"][2], pd["d"][2]
-                Kg = pd["g"][2] if gated else Ku
-                # Row-tile tiers as on the GPU side (block_sparse_mlp): one launch per tile over
-                # its expert range. Streamed experts are mul1 by construction
-                fc = [counts_h[e] for _, e, _, _ in per_e if counts_h[e] <= fused_t]
-                t1 = sum(1 for c in fc if 16 < c <= 32)
-                t2 = sum(1 for c in fc if c > 32)
-                tiers = [(t2, 33, fused_t, 64), (t1, 17, 32, 32), (len(fc) - t1 - t2, 1, 16, 16)] \
-                    if TUNING.mtile and (t1 or t2) else [(n_fused, 1, fused_t, 16)]
-                for n_act, lo, hi, mt in tiers:
-                    if not n_act:
+                heavy = [(bi, e) for bi, e, _, _ in per_e if not (fused_t and counts_h[e] <= fused_t)]
+                if recon is not None:
+                    row_cap = min(recon.max_rows, RECON_ROWS)
+                    single = [(bi, e) for bi, e in heavy if counts_h[e] > row_cap]
+                    heavy = [(bi, e) for bi, e in heavy if counts_h[e] <= row_cap]
+                else:
+                    single = heavy
+                    heavy = []
+                if heavy:
+                    if recon_ctx is None:
+                        hi = spec["hi"]
+                        y_in = y if y.shape[1] == hi else torch.nn.functional.pad(y, (0, hi - y.shape[1]))
+                        # exl3_moe_rows only indexes valid [0, rows) rows (zeros padded rows itself),
+                        # so y_in needs no sentinel row copy
+                        recon_ctx = (
+                            y_in if y_in.is_contiguous() else y_in.contiguous(),
+                            torch.cat([token_sorted, torch.full((1,), rows, dtype = token_sorted.dtype,
+                                                                device = y.device)]),
+                            torch.cat([weight_sorted.half(), torch.zeros((1,), dtype = torch.half,
+                                                                         device = y.device)]),
+                        )
+                    y_ext, tok_ext, w_ext = recon_ctx
+                    base = vslot.data_ptr()
+                    slot_of = {e: bi for bi, e in heavy}
+                    for grp in recon.plan([e for _, e in heavy], lambda e: counts_h[e]):
+                        bb = [base + slot_of[e] * exp_b for e in grp]
+                        recon.run_group(
+                            y_ext, out_ext, tok_ext, w_ext,
+                            grp, [offs[e] for e in grp], [counts_h[e] for e in grp],
+                            ptrs = (bb if gated else None, [b + gb for b in bb], [b + gb + ub for b in bb]))
+                    heavy = []
+                single_ids = {e for _, e in single} if recon is not None else None
+                dq_sub = int(os.environ.get("EXL3_PREFILL_SUB_CHUNK", "4096"))
+                for bi, e, idx, wseg in per_e:
+                    if fused_t and counts_h[e] <= fused_t:
                         continue
-                    ext.exl3_moe(
-                        y, out, ec, tok, wts,
-                        fbufs[0], fbufs[1], fbufs[2], fbufs[3],
-                        spec["activation"], Kg, Ku, Kd,
-                        tblt[0], tblt[1], tblt[2], tblt[3], tblt[4], tblt[5],
-                        tblt[6], tblt[7], tblt[8],
-                        False, True, False, True, False, True,
-                        float(spec["act_limit"] or 0.0), n_act, None, None, lo, hi, mt
-                    )
-
-            # Heavy tier: batched reconstruct (groups of experts, a handful of launches per
-            # group; see moe_batch_recon.py) when eligible, else per expert
-            heavy = [(bi, e) for bi, e, _, _ in per_e if not (fused_t and counts_h[e] <= fused_t)]
-            if recon is not None:
-                # Experts above the batched tier's row cap stay on the per-expert loop (large
-                # slabs pad and stream more than they save in launches)
-                single = [(bi, e) for bi, e in heavy if counts_h[e] > recon.max_rows]
-                heavy = [(bi, e) for bi, e in heavy if counts_h[e] <= recon.max_rows]
-            else:
-                # No batched tier (EXL3_MOE_STREAM_BATCH_RECON=0 or biased experts): every
-                # heavy expert runs on the per-expert loop below
-                single = heavy
-                heavy = []
-            if heavy:
-                if recon_ctx is None:
-                    # Padding sources / sinks: a zero input row, an output sink row (out is a
-                    # view of the first `rows` rows of out_ext) and sentinel entries after the
-                    # sorted assignment lists
+                    if single_ids is not None and e not in single_ids:
+                        continue
+                    boff = (bi * exp_b) // 2
                     hi = spec["hi"]
-                    y_in = y if y.shape[1] == hi else torch.nn.functional.pad(y, (0, hi - y.shape[1]))
-                    recon_ctx = (
-                        torch.cat([y_in, torch.zeros((1, hi), dtype = y.dtype, device = y.device)]),
-                        torch.cat([token_sorted, torch.full((1,), rows, dtype = token_sorted.dtype,
-                                                            device = y.device)]),
-                        torch.cat([weight_sorted.half(), torch.zeros((1,), dtype = torch.half,
-                                                                     device = y.device)]),
-                    )
-                y_ext, tok_ext, w_ext = recon_ctx
-                base = vslot.data_ptr()
-                slot_of = {e: bi for bi, e in heavy}
-                for grp in plan_groups([e for _, e in heavy], lambda e: counts_h[e], recon.cap):
-                    # Trellis addresses inside the VRAM slot, per projection
-                    bb = [base + slot_of[e] * exp_b for e in grp]
-                    recon.run_group(
-                        y_ext, out_ext, tok_ext, w_ext,
-                        grp, [offs[e] for e in grp], [counts_h[e] for e in grp],
-                        ptrs = (bb if gated else None, [b + gb for b in bb], [b + gb + ub for b in bb]))
-                heavy = []
-            single_ids = {e for _, e in single} if recon is not None else None
-            for bi, e, idx, wseg in per_e:
-                if fused_t and counts_h[e] <= fused_t:
-                    continue
-                if single_ids is not None and e not in single_ids:
-                    continue
-                boff = (bi * exp_b) // 2
-                xg = y.index_select(0, idx)
-                # Zero-pad to the quantized input width (the had transform requires it)
-                hi = spec["hi"]
-                if xg.shape[1] != hi:
-                    xg = torch.nn.functional.pad(xg, (0, hi - xg.shape[1]))
-                we = wseg.float().unsqueeze(1)
-                def tview(off_b, dims):
-                    k, n, K = dims
-                    numel = (k // 16) * (n // 16) * int(16 * K)
-                    return vslot[boff + off_b // 2 : boff + off_b // 2 + numel] \
-                        .view(k // 16, n // 16, int(16 * K))
-                # Same output dtypes as the resident experts: the intermediate as the model's
-                # interm_dtype, the down projection fp32 (the activation casts to half for the
-                # down GEMM either way)
-                idt = torch.float if spec.get("interm_fp32") else torch.half
-                if gated:
-                    gy = self._dq_linear(xg, tview(0, pd["g"]), pd["g"],
-                                         aux["suh_g"][e], aux["svh_g"][e],
-                                         aux["bias_g"][e] if aux.get("bias_g") else None,
-                                         st["w_scratch"], out_dtype = idt)
-                uy = self._dq_linear(xg, tview(gb, pd["u"]), pd["u"],
-                                     aux["suh_u"][e], aux["svh_u"][e],
-                                     aux["bias_u"][e] if aux.get("bias_u") else None,
-                                     st["w_scratch"], out_dtype = idt)
-                a = self._act(spec, gy if gated else None, uy) if gated else self._act(spec, None, uy)
-                dy = self._dq_linear(a, tview(gb + ub, pd["d"]), pd["d"],
-                                     aux["suh_d"][e], aux["svh_d"][e],
-                                     aux["bias_d"][e] if aux.get("bias_d") else None,
-                                     st["w_scratch"], out_dtype = torch.float)
-                out.index_add_(0, idx, dy[:, :h] * we)
-            st["wconsumed_ev"][ws].record(torch.cuda.current_stream())
+                    def tview(off_b, dims):
+                        k, n, K = dims
+                        numel = (k // 16) * (n // 16) * int(16 * K)
+                        return vslot[boff + off_b // 2 : boff + off_b // 2 + numel] \
+                            .view(k // 16, n // 16, int(16 * K))
+                    idt = torch.float if spec.get("interm_fp32") else torch.half
+                    n_e = idx.shape[0]
+                    step = dq_sub if (dq_sub > 0 and n_e > dq_sub) else n_e
+                    for r0 in range(0, n_e, step):
+                        r1 = min(r0 + step, n_e)
+                        idx_s = idx[r0:r1]
+                        xg = y.index_select(0, idx_s)
+                        if xg.shape[1] != hi:
+                            xg = torch.nn.functional.pad(xg, (0, hi - xg.shape[1]))
+                        we = wseg[r0:r1].float().unsqueeze(1)
+                        if gated:
+                            gy = self._dq_linear(xg, tview(0, pd["g"]), pd["g"],
+                                                 aux["suh_g"][e], aux["svh_g"][e],
+                                                 aux["bias_g"][e] if aux.get("bias_g") else None,
+                                                 st["w_scratch"], out_dtype = idt)
+                        uy = self._dq_linear(xg, tview(gb, pd["u"]), pd["u"],
+                                             aux["suh_u"][e], aux["svh_u"][e],
+                                             aux["bias_u"][e] if aux.get("bias_u") else None,
+                                             st["w_scratch"], out_dtype = idt)
+                        del xg
+                        a = self._act(spec, gy if gated else None, uy) if gated else self._act(spec, None, uy)
+                        if gated:
+                            del gy
+                        del uy
+                        dy = self._dq_linear(a, tview(gb + ub, pd["d"]), pd["d"],
+                                             aux["suh_d"][e], aux["svh_d"][e],
+                                             aux["bias_d"][e] if aux.get("bias_d") else None,
+                                             st["w_scratch"], out_dtype = torch.float)
+                        del a
+                        dy_h = dy[:, :h]
+                        dy_h.mul_(we)
+                        out.index_add_(0, idx_s, dy_h)
+                        del dy, dy_h
+                st["wconsumed_ev"][ws].record(torch.cuda.current_stream())
 
-        # Collect the CPU tail (by now usually complete) and merge
-        if tail_jobs:
-            self._collect_compute(tail_jobs, out_t, rtmp, h)
-            out.index_add_(0, tidx, out_t)
-        return out
+                # Keep the double-buffer pipeline full: immediately enqueue next unstarted batch
+                if next_enq < len(batches):
+                    nws = self._enqueue_stream_batch_dma(
+                        layer_idx, batches[next_enq], st, spec, y.device, blocks, pinned_chunks,
+                        exp_b, gb, ub, pd, layout, restore, abort)
+                    ws_queue.append(nws)
+                    next_enq += 1
+
+            if tail_jobs:
+                self._collect_compute(tail_jobs, out_t, rtmp, h)
+                out.index_add_(0, tidx, out_t)
+            return out
 
     def unregister(self):
         # Called per offloaded layer on unload; shut down when the model releases the last
@@ -2207,9 +2673,11 @@ class MoeCpuHost:
                     # The child's main thread serves the pipe at runtime (expert installs);
                     # the flag stops its compute thread, the message unblocks the recv loop
                     if self.conn is not None:
-                        self.conn.send(("quit",))
+                        self._send_queue.put(("quit",))
                 elif self.conn is not None:
-                    self.conn.send(("quit",))
+                    self._send_queue.put(("quit",))
+                self._send_queue.put(None)
+                self._sender.join(timeout = 5)
                 self.proc.join(timeout = 5)
                 if self.proc.is_alive():
                     self.proc.terminate()
@@ -2219,6 +2687,7 @@ class MoeCpuHost:
             except Exception:
                 pass
             self.proc = None
+        self._tier_synced = False
         # Full reset: a later re-registration must not resolve stale indices against a child
         # that no longer exists
         self.specs = []
@@ -2247,7 +2716,7 @@ class MoeCpuHost:
             self.wviews = None
             self.sstate = None
             self._dev_bufs = {}
-            self.v_quit = self.v_pass_wake = self.v_abort = self.v_ready = None
+            self.v_quit = self.v_pass_wake = self.v_hot = self.v_abort = self.v_ready = None
             self.v_jobs_tail = self.v_jobs_head = self.v_jobs = None
             self.v_stage_tail = self.v_stage_head = self.v_stage_jobs = None
             self._flags_u32 = None
@@ -2267,6 +2736,9 @@ class MoeCpuHost:
         self.layer_auxloc = []
         self._promo = {}
         maps, self.arena_maps = self.arena_maps, []
+        if self._arena_pending is not None:
+            maps.append(self._arena_pending[3])
+            self._arena_pending = None
         if maps:
             import gc
             gc.collect()
@@ -2286,3 +2758,10 @@ class MoeCpuHost:
             self.shm = None
         self.started = False
         self.by_key = {}
+        # Last counted host out releases the process-wide placement: restore the mask
+        # saved at apply time so processes spawned afterwards (and a later load, which
+        # then replans) see the full mask again. Clearing the flag first keeps a second
+        # shutdown() (atexit after the live-layers path) from double-counting
+        if self._affinity_counted:
+            self._affinity_counted = False
+            _restore_host_affinity()

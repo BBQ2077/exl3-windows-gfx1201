@@ -3,6 +3,7 @@ from functools import partial
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import argparse
+import time
 from pathlib import Path
 import tempfile
 import webbrowser
@@ -26,16 +27,6 @@ def write_svg_to_temp(svg: str) -> Path:
     path = Path(tempfile.gettempdir()) / "extracted_svg.svg"
     path.write_text(svg, encoding = "utf-8")
     return path
-
-def response_token_budget(prompt_tokens, context_tokens, requested_tokens, draft_tokens):
-    """Use remaining cache, reserving the generator's speculative window."""
-    if requested_tokens < 0:
-        raise ValueError("requested_tokens must be >= 0")
-    available = context_tokens - prompt_tokens - 1 - draft_tokens
-    if available < 1:
-        return 0
-    return available if requested_tokens == 0 else min(requested_tokens, available)
-
 
 @torch.inference_mode()
 def main(args):
@@ -81,8 +72,14 @@ def main(args):
     model, config, cache, tokenizer, draft_model, draft_config, draft_cache = model_init.init(args)
     context_length = cache.max_num_tokens
 
-    if max_response_tokens < 0:
-        raise ValueError("--max_response_tokens must be >= 0 (0 uses remaining context)")
+    # Limit max_response_tokens if cache_size is too small
+    if max_response_tokens > context_length // 2:
+        max_response_tokens = context_length // 2
+        print_error(
+            f" !! --max_response_tokens {args.max_response_tokens} leaves no room in the cache "
+            f"({context_length} tokens) for the system prompt and user messages. Reducing max response "
+            f"tokens to {max_response_tokens}."
+        )
 
     # Generator
     generator = Generator(
@@ -96,6 +93,7 @@ def main(args):
         hybrid_draft_tokens = args.hybrid_draft_tokens,
         ngram_corpus = args.ngram_corpus,
         dynamic_draft_tokens = args.dynamic_draft,
+        sparse_draft_head = args.sparse_draft_head,
         draft_confidence = args.draft_confidence,
         cpu_cache_size = int(args.cpu_cache_size * 1024 ** 3),
         disk_cache_dir = args.disk_cache_dir,
@@ -105,9 +103,9 @@ def main(args):
         max_chunk_size = args.generator_chunk_size,
     )
     vra_last = None   # previous /vra report, for the delta column
-    stop_conditions = [sc for sc in prompt_format.stop_conditions(tokenizer) if sc]
-    if config.eos_token_id_list and all(config.eos_token_id_list):
-        stop_conditions += config.eos_token_id_list
+    # Ignore missing tokens and empty stop strings, but keep token ID 0.
+    stop_conditions = [sc for sc in prompt_format.stop_conditions(tokenizer) if sc is not None and sc != ""]
+    stop_conditions.extend(e for e in config.eos_token_id_list if e is not None)
 
     # Sampler
     sampler = model_init.get_arg_sampler(args)
@@ -483,13 +481,20 @@ def main(args):
 
         # Tokenize context and trim from head if too long
         def get_input_ids(_prefix):
-            frm_context = prompt_format.format(system_prompt, context, think)
-            if _prefix:
-                frm_context += prefix
-            elif think and prompt_format.thinktag()[0] is not None and prompt_format.inject_thinktag():
-                frm_context += prompt_format.thinktag()[0]
-            ids_ = tokenizer.encode(frm_context, add_bos = add_bos, encode_special_tokens = True)
-            exp_len_ = ids_.shape[-1] + 2 + generator.max_draft_tokens
+            if isinstance(prompt_format, PromptFormat_qwen4):
+                ids_ = torch.tensor([prompt_format.format_ids(
+                    tokenizer, system_prompt, context, think,
+                    prefix = _prefix,
+                    inject_thinktag = not _prefix and think and prompt_format.inject_thinktag(),
+                )], dtype = torch.long)
+            else:
+                frm_context = prompt_format.format(system_prompt, context, think)
+                if _prefix:
+                    frm_context += _prefix
+                elif think and prompt_format.thinktag()[0] is not None and prompt_format.inject_thinktag():
+                    frm_context += prompt_format.thinktag()[0]
+                ids_ = tokenizer.encode(frm_context, add_bos = add_bos, encode_special_tokens = True)
+            exp_len_ = ids_.shape[-1] + max_response_tokens + 1
             return ids_, exp_len_
 
         def fits(_exp_len):
@@ -509,32 +514,26 @@ def main(args):
                 ids, exp_len = get_input_ids(prefix)
             if not fits(exp_len):
                 print_error(
-                    f" !! Prompt needs at least {exp_len} tokens of cache including generation "
-                    f"headroom, but only {context_length} are available. Increase --cache_size "
-                    f"or shorten the prompt."
+                    f" !! Prompt needs {exp_len} tokens of cache (including {max_response_tokens} "
+                    f"reserved for the response) but only {context_length} are available. Increase "
+                    f"--cache_size or reduce --max_response_tokens."
                 )
                 context = context[:-1]
                 continue
 
-        response_limit = response_token_budget(
-            ids.shape[-1], generator.max_total_tokens, max_response_tokens, generator.max_draft_tokens
-        )
-        print_info(
-            f"Context: {generator.max_total_tokens:,} tokens; prompt: {ids.shape[-1]:,}; "
-            f"response capacity: {response_limit:,} tokens (thinking + answer)."
-        )
         last_input_ids = ids.clone()
 
         # Inference
         jobs = [Job(
             input_ids = ids,
-            max_new_tokens = response_limit,
+            max_new_tokens =  max_response_tokens,
             stop_conditions = stop_conditions,
             sampler = sampler,
             banned_strings = banned_strings,
             token_healing = enable_healing,
             return_logits = save_probs > 0,
-            stop_on_loop = (args.loop_window, args.loop_min_reps),
+            stop_on_loop = True,
+            decode_special_tokens = prompt_format.decode_special_tokens(),
             identifier = n,
         ) for n in range(num_completions)]
         generator.enqueue(jobs)
@@ -543,6 +542,7 @@ def main(args):
         saved_samples = []
 
         completions = ["" for _ in range(num_completions)]
+        finished = []  # (time of the final result, final result) per completion
 
         # Stream response
         stop_reason = None
@@ -558,6 +558,8 @@ def main(args):
                     if bid is None: continue
                     chunk = r.get("text", "")
                     completions[bid] += chunk
+                    if r["eos"]:
+                        finished.append((time.perf_counter(), r))
                     if bid != 0: continue
                     s.stream(chunk)
                     token_ids = r.get("token_ids")
@@ -589,7 +591,7 @@ def main(args):
         last_tokens = ids[0].tolist()
 
         if stop_reason == "max_new_tokens":
-            print(f"\n{col_error} !! Response reached its {response_limit}-token capacity.{col_default}")
+            print(f"\n{col_error} !! Response exceeded {max_response_tokens} tokens and was cut short.{col_default}")
 
         if stop_reason == "loop_detected":
             print(f"\n{col_error} !! Loop detected, generation stopped.{col_default}")
@@ -627,6 +629,18 @@ def main(args):
                 print_info(f"Completion {i+1} / {num_completions}")
                 print("\n" + completions[i])
 
+            # Aggregate generation throughput: all new tokens over the span from the first completion's first
+            # generated token to the last completion's end (prefill excluded)
+            if len(finished) == num_completions:
+                total_tokens = sum(fr["new_tokens"] for _, fr in finished)
+                span = max(t for t, _ in finished) - min(t - fr["time_generate"] for t, fr in finished)
+                if span > 0:
+                    print(
+                        f"\nBatch: {col_info}{num_completions}{col_default} completions, "
+                        f"{col_info}{total_tokens:,}{col_default} tokens in {col_info}{span:.2f}{col_default} s, "
+                        f"{col_info}{total_tokens / span:.2f}{col_default} t/s aggregate"
+                    )
+
         # Add response to context
         response = s.all_text.strip()
 
@@ -663,7 +677,7 @@ if __name__ == "__main__":
     parser.add_argument("-bn", "--bot_name", type = str, default = "Assistant", help = "Bot name (raw mode only)")
     parser.add_argument("-mli", "--multiline", action = "store_true", help = "Enable multi line input (use Alt-Enter to submit input)")
     parser.add_argument("-sp", "--system_prompt", type = str, help = "Use custom system prompt")
-    parser.add_argument("-maxr", "--max_response_tokens", type = int, default = 0, help = "Max tokens per response including thinking; 0 uses remaining context (default)")
+    parser.add_argument("-maxr", "--max_response_tokens", type = int, default = 5000, help = "Max tokens per response, default = 5000")
     parser.add_argument("-basic", "--basic_console", action = "store_true", help = "Use basic console output (no markdown and fancy prompt input")
     parser.add_argument("-think", "--think", action = "store_true", help = "Use (very simplistic) reasoning template and formatting")
     parser.add_argument("-no_think", "--no_think", action = "store_true", help = "Suppress think tags (won't necessarily stop reasoning model from reasoning anyway)")
@@ -676,8 +690,6 @@ if __name__ == "__main__":
     parser.add_argument("-save_svg", "--save_svg", action = "store_true", help = "Extract SVG from response (use with --save)")
     parser.add_argument("-dbg", "--debug", action = "store_true", help = "Print extra debug stuff")
     parser.add_argument("-ups", "--updates-per-second", type = int, help = "Max number of console updates per second (markdown console), default: 30", default = 30)
-    parser.add_argument("-lw", "--loop_window", type = int, help = "Loop detection window in tokens, default = 300", default = 300)
-    parser.add_argument("-lmr", "--loop_min_reps", type = int, help = "Min. reps to detect, default = 3", default = 3)
     parser.add_argument("-vis", "--visualize_cache", action = "store_true", help = "Show cache visualizer (slow)")
     parser.add_argument("-gcs", "--generator_chunk_size", type = int, default = 2048, help = "Maximum prompt-prefill chunk size, default = 2048")
     _args = parser.parse_args()

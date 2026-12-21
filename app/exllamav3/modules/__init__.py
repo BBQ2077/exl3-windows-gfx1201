@@ -9,13 +9,16 @@ from .ngram_embedding import NGramEmbedding
 from .ple import PLELayer
 from .attn import Attention
 from .mla_attn import MLAttention
-from .sliding_attn import SlidingAttention, SWAState, SWALayerState
+from .sliding_attn import SlidingAttention, SWAState, SWALayerState, SWATailState
 from .gated_delta_net import GatedDeltaNet, GDNState, GDNLayerState
 from .mamba2 import Mamba2
-from .short_conv import ShortConv, ShortConvState, ShortConvLayerState
+from .short_conv import ShortConv, ShortConvState, ShortConvLayerState, CausalConv
+from .rel_bias import HeadClip, RelativeBias
+from .attn_residual import AttnResidual, ExpandBlockStates, MessageGate
 from .gated_rmsnorm import GatedRMSNorm
-from .hyperconnections import HyperConnection, ExpandStreams, HyperHead, GatedResidual
+from .hyperconnections import HyperConnection, ExpandStreams, HyperHead, GatedResidual, WideResidual
 from .transformer import TransformerBlock, ParallelDecoderBlock
 from .conv import Conv
 from .pos_embedding import PosEmbedding
+from .pixel_unshuffle import PixelUnshuffle
 from .gather import OutputGather

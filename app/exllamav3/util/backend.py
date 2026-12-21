@@ -36,12 +36,15 @@ def _env(name: str, cuda, rocm):
 
 # --- Tuning defaults --------------------------------------------------------------------------------------
 
-# Q/K/V projections as one sliced GEMM bundle (mgemm): the RDNA mgemv has no sliced form
-QKV_SLICE = _env("EXL3_QKV_SLICE", 1, 0) != "0"
+# Q/K/V(/G/index) and GDN QKV+Z projections as one sliced GEMM bundle (mgemm)
+QKV_SLICE = _env("EXL3_QKV_SLICE", 1, 1) != "0"
 
 # int8-activation GEMV for mul1 tensors at small m (exl3_gemv_int8.cu, which holds the same default): off on
 # ROCm, where the RDNA fdot2 GEMVs are faster at these shapes
 INT8_GEMV_MODE = int(_env("EXL3_INT8_GEMV", 2, 0))
+
+# INT8 tensor-core / WMMA prefill for mul1 tensors (igemm_had.cu on CUDA sm_80+, rocm/igemm_had_rocm.cu on RDNA3/4)
+INT8_PREFILL_MODE = int(_env("EXL3_INT8_PREFILL", 1, 1))
 
 # Fused MoE prefill kernel: the RDNA kernel (rocm/quant/exl3_moe_inner_rdna.cuh) pipelines and tiles the
 # rows itself, so it takes experts up to 512 rows and neither the batched reconstruct tier nor the 32 / 64-row
@@ -50,10 +53,23 @@ MOE_FUSED_ROWS = int(_env("EXL3_MOE_FUSED_ROWS", 128, 512))
 MOE_BATCH_RECON = _env("EXL3_MOE_BATCH_RECON", 1, 0) != "0"
 MOE_MTILE = _env("EXL3_MOE_MTILE", 1, 0) != "0"
 
+# CPU MoE handoff (model/moe_cpu_host.py, cpu/moe_handoff.cu): stream memory operations for the flag waits and
+# writes on CUDA. On ROCm, hipStreamWriteValue64 / hipStreamWaitValue64 do not reliably order the slot copies
+# against the flags (the worker or the GPU can read data from before the handoff), so ROCm uses the flag
+# kernels (system-scope release / acquire), which are exact there and no slower
+MOE_MEMOPS = _env("EXL3_MOE_MEMOPS", 1, 0) != "0"
+
 # mHC launch-count folds at decode row counts (hc_mix_fused, hc_fuse.cuh): apply_ deferred into the next
-# site's mix, the following RMSNorm run inside its finalize. Bit-identical to the unfused launches; on by
-# default where the per-launch cost dominates these small kernels (RDNA)
-HC_FOLD = _env("EXL3_HC_FOLD", 0, 1) != "0"
+# site's mix, the following RMSNorm run inside its finalize. Bit-identical to the unfused launches; wins on
+# CUDA for R <= 8 (+6-11% at R = 1, neutral/slower past R = 8 due to 1-block/row norm) and up to R <= 32 on
+# ROCm where per-launch overhead dominates
+HC_FOLD = _env("EXL3_HC_FOLD", 1, 1) != "0"
+HC_FOLD_MAX_R = 32 if ROCM else 8
+
+# Largest batch that takes the decode paths running a layer's attention, GDN, MLP or MoE as one C++ call. At
+# most MAX_BSZ of BC_Attention and BC_GatedDeltaNetSplit and MAX_BSZN of mlp.h, which are the same on every
+# backend. ROCm stops at 8, where its own multi-row decode kernels end
+DECODE_MAX_BSZ = 8 if ROCM else 32
 
 # Split-decode attention (triton_paged.py, bc_attn.py): AMD's Triton backend runs the split kernel at
 # 8 warps / 1 stage without spilling to scratch, where 4 / 2 does. gfx1100 is measured separately: at

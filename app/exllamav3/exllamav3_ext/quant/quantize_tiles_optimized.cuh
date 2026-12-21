@@ -1,27 +1,42 @@
 #pragma once
 
-// Dense specializations tuned on sm_120
+// Dense specializations tuned on sm_120 and gfx1201
 #include "quantize_tiles_kernel.cuh"
+#if defined(USE_ROCM)
+#include "../rocm/quant/quantize_tiles_rdna.cuh"
+#else
+#include "quantize_tiles_grouped.cuh"
+#endif
 
-// Block geometry, tuned on sm_120: one resident block per SM
-__host__ __device__ constexpr int qt_optimized_threads(int K, int cb)
+// Block geometry for the dense kernels.
+__host__ __device__ constexpr int qt_optimized_threads(int K, int cb, bool rdna = false)
 {
+    if (rdna) return K <= 3 ? 1024 : K == 4 ? 512 : 256;
     return K == 5 || K == 6 || (K == 7 && cb != 0) ? 512 : 1024;
 }
 
-template <int K, int cb, int L = 256>
-__global__ __launch_bounds__(qt_optimized_threads(K, cb), 1) void quantize_tiles_optimized_kernel(
+__host__ __device__ constexpr int qt_history_stride(int K, int cb, bool rdna)
+{
+    if (rdna && K <= 4) return sizeof(uint32_t) * qt_optimized_threads(K, cb, true);
+    return (65536 >> K) / (K == 1 ? 8 : 1);
+}
+
+template <int K, int cb, int LT = 256, bool RDNA = false>
+__global__ __launch_bounds__(qt_optimized_threads(K, cb, RDNA), 1) void quantize_tiles_optimized_kernel(
     const float* __restrict__ input_tiles_ptr, float* __restrict__ output_tiles_ptr,
     uint16_t* __restrict__ output_indices_ptr, half* __restrict__ temp_costs_ptr,
-    uint16_t* __restrict__ temp_edges_ptr, const half2* __restrict__ lut)
+    uint16_t* __restrict__ temp_edges_ptr, const half2* __restrict__ lut, const int tile_len)
 {
-    static_assert(K >= 1 && K <= 8 && L % 2 == 0);
-    constexpr int NT = qt_optimized_threads(K, cb);
+    static_assert(K >= 1 && K <= 8 && LT % 2 == 0);
+    // LT = 0: the length comes with the launch (embedding rows, see quantize_tiles_kernel.cuh)
+    const int L = LT ? LT : tile_len;
+    __builtin_assume(L >= 16);
+    constexpr int NT = qt_optimized_threads(K, cb, RDNA);
     constexpr int NW = NT / 32;
     constexpr int Kr = 16 - K;
     constexpr int max_q = 1 << K;
     constexpr int edges = 65536 >> K;
-    constexpr int history_bytes = L * edges / (K == 1 ? 8 : 1);
+    const int history_bytes = L * qt_history_stride(K, cb, RDNA);
     const int tile_idx = blockIdx.x;
     const int thread = threadIdx.x;
     const float* input_tile = input_tiles_ptr + L * tile_idx;
@@ -30,15 +45,22 @@ __global__ __launch_bounds__(qt_optimized_threads(K, cb), 1) void quantize_tiles
     uint8_t* temp_edges = reinterpret_cast<uint8_t*>(temp_edges_ptr) + (int64_t)history_bytes * tile_idx;
 
     extern __shared__ uint8_t shbuf[];
+#if QT_OPTIMIZED_COSTS_ONLY
+    half* temp_costs = reinterpret_cast<half*>(shbuf);
+    int* sh_idx = reinterpret_cast<int*>(temp_costs);
+    auto in_w = [&](int idx) { return __float2half_rn(__ldg(input_tile + idx)); };
+#else
     half* sh_input_tile = reinterpret_cast<half*>(shbuf);
     // Retain the measured shared-memory layout, including the unused half-minimum area.
     int* sh_idx = reinterpret_cast<int*>(shbuf + L * sizeof(half) + 64);
     half* temp_costs = reinterpret_cast<half*>(shbuf + L * sizeof(half) + 64 + 128);
-    // K=1 stages the next costs in registers, then overwrites this single shared buffer.
-    half* temp_costs_inc = temp_costs + (K == 1 ? 0 : edges);
     for (int i = thread; i < L; i += NT)
         sh_input_tile[i] = __float2half_rn(input_tile[i]);
     __syncthreads();
+    auto in_w = [&](int idx) { return sh_input_tile[idx]; };
+#endif
+    // K=1 stages the next costs in registers, then overwrites this single shared buffer.
+    half* temp_costs_inc = temp_costs + (K == 1 ? 0 : edges);
     auto ring = [&](int i, int roll)
     {
         int ri = i + roll;
@@ -58,6 +80,9 @@ __global__ __launch_bounds__(qt_optimized_threads(K, cb), 1) void quantize_tiles
             best = min(best, key);
         }
         best = qt_warp_min(best);
+#if QT_OPTIMIZED_COSTS_ONLY
+        __syncthreads();   // every cost read must finish before the scratch aliases temp_costs
+#endif
         if ((thread & 31) == 0)
             ((uint32_t*)sh_idx)[thread >> 5] = best;
         __syncthreads();
@@ -79,6 +104,13 @@ __global__ __launch_bounds__(qt_optimized_threads(K, cb), 1) void quantize_tiles
             {
                 const int ri = ring(i, roll);
                 int branch;
+                if constexpr (RDNA && K <= 4)
+#if defined(USE_ROCM)
+                    branch = qt_branch_rdna<K, NT>(temp_edges, ri, edge);
+#else
+                    branch = qt_branch_grouped<K, NT>(temp_edges, ri, edge);
+#endif
+                else
                 if constexpr (K == 1)
                 {
                     const auto* bits = reinterpret_cast<const uint32_t*>(temp_edges);
@@ -115,6 +147,16 @@ __global__ __launch_bounds__(qt_optimized_threads(K, cb), 1) void quantize_tiles
         backward(0, true, end_state);
     };
 
+    if constexpr (RDNA)
+    {
+        static_assert(LT == 256);
+#if defined(USE_ROCM)
+        qt_solve_rdna<K, cb, NT>(input_tile, temp_costs, temp_edges, lut, solve);
+#else
+        qt_solve_grouped<K, cb, NT>(input_tile, temp_costs, temp_edges, lut, solve);
+#endif
+    }
+    else
     // K=1: procedural decode, register-staged costs, and one traceback bit per state.
     if constexpr (K == 1)
     {
@@ -132,7 +174,7 @@ __global__ __launch_bounds__(qt_optimized_threads(K, cb), 1) void quantize_tiles
                 half* t = temp_costs;
                 temp_costs = temp_costs_inc;
                 temp_costs_inc = t;
-                half2 w = __half2half2(sh_input_tile[ri]);
+                half2 w = __half2half2(in_w(ri));
 
                 #pragma unroll
                 for (int j = 0; j < NP; ++j)
@@ -229,7 +271,7 @@ __global__ __launch_bounds__(qt_optimized_threads(K, cb), 1) void quantize_tiles
                 half* t = temp_costs;
                 temp_costs = temp_costs_inc;
                 temp_costs_inc = t;
-                half2 w = __half2half2(sh_input_tile[ri]);
+                half2 w = __half2half2(in_w(ri));
                 #pragma unroll
                 for (int j = 0; j < NP; ++j)
                 {
@@ -306,7 +348,7 @@ __global__ __launch_bounds__(qt_optimized_threads(K, cb), 1) void quantize_tiles
                 half* t = temp_costs;
                 temp_costs = temp_costs_inc;
                 temp_costs_inc = t;
-                half2 w = __half2half2(sh_input_tile[ri]);
+                half2 w = __half2half2(in_w(ri));
                 #pragma unroll
                 for (int j = 0; j < NP; ++j)
                 {
@@ -361,7 +403,7 @@ __global__ __launch_bounds__(qt_optimized_threads(K, cb), 1) void quantize_tiles
 
             for (int out_edge_idx = 2 * thread; out_edge_idx < edges; out_edge_idx += 2 * NT)
             {
-                const half2 w2 = __half2half2(sh_input_tile[ri]);
+                const half2 w2 = __half2half2(in_w(ri));
                 int in_edge_idx = out_edge_idx >> K;
                 half2 decoded2;
                 decoded2 = __ldg(lut + ((out_edge_idx) >> 1));
@@ -410,7 +452,7 @@ __global__ __launch_bounds__(qt_optimized_threads(K, cb), 1) void quantize_tiles
 
                 for (int out_edge_idx = 2 * thread; out_edge_idx < edges; out_edge_idx += 2 * NT)
                 {
-                    const half2 w2 = __half2half2(sh_input_tile[ri]);
+                    const half2 w2 = __half2half2(in_w(ri));
                     int in_edge_idx = out_edge_idx >> K;
                     half2 decoded2;
                     decoded2 = __ldg(lut + ((out_edge_idx) >> 1));
@@ -479,7 +521,7 @@ __global__ __launch_bounds__(qt_optimized_threads(K, cb), 1) void quantize_tiles
                 half* t = temp_costs;
                 temp_costs = temp_costs_inc;
                 temp_costs_inc = t;
-                half2 w = __half2half2(sh_input_tile[ri]);
+                half2 w = __half2half2(in_w(ri));
                 uint32_t owned0[(NP + 31) / 32], owned1[(NP + 31) / 32];
                 #pragma unroll
                 for (int j = 0; j < NP; ++j)

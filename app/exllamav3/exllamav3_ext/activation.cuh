@@ -37,6 +37,25 @@ void silu_oai_mul
     const float act_limit
 );
 
+void softcap_swiglu_mul_gr
+(
+    const at::Tensor& x,
+    const at::Tensor& y,
+    at::Tensor& z,
+    const float limit_g,
+    const float limit_u,
+    Graph* graph
+);
+
+void softcap_swiglu_mul
+(
+    const at::Tensor& x,
+    const at::Tensor& y,
+    at::Tensor& z,
+    const float limit_g,
+    const float limit_u
+);
+
 void gelu_mul_gr
 (
     const at::Tensor& x,
@@ -64,6 +83,24 @@ void relu2_mul_gr
 );
 
 void relu2_mul
+(
+    const at::Tensor& x,
+    const at::Tensor& y,
+    at::Tensor& z,
+    const float act_limit
+);
+
+// NemoChonk clamped ReLU^2: relu(c * tanh(x / c))^2 -> z (y unused; same buffer contract as relu2_mul)
+void clamped_relu2_mul_gr
+(
+    const at::Tensor& x,
+    const at::Tensor& y,
+    at::Tensor& z,
+    const float act_limit,
+    Graph* graph
+);
+
+void clamped_relu2_mul
 (
     const at::Tensor& x,
     const at::Tensor& y,

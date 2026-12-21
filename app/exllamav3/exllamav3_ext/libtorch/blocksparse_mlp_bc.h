@@ -52,6 +52,9 @@ py::class_<BC_BlockSparseMLP, std::shared_ptr<BC_BlockSparseMLP>>(m, "BC_BlockSp
         c10::optional<at::Tensor>,
         c10::optional<at::Tensor>,
         bool,
+        bool,
+        bool,
+        float,
         bool
     >(),
     py::arg("yh2"),
@@ -105,9 +108,36 @@ py::class_<BC_BlockSparseMLP, std::shared_ptr<BC_BlockSparseMLP>>(m, "BC_BlockSp
     py::arg("up_bias_ptrs") = py::none(),
     py::arg("down_bias_ptrs") = py::none(),
     py::arg("act_relu2") = false,
-    py::arg("sh_coop") = false
+    py::arg("sh_coop") = false,
+    py::arg("act_softcap") = false,
+    py::arg("act_limit2") = 0.0f,
+    py::arg("act_clamped_relu2") = false
 )
 .def_readonly("sh_coop", &BC_BlockSparseMLP::sh_coop)
-.def("run_bszN", &BC_BlockSparseMLP::run_bszN)
+.def("run_bszN", &BC_BlockSparseMLP::run_bszN,
+    py::arg("y"),
+    py::arg("selected_experts"),
+    py::arg("routing_weights"),
+    py::arg("allow_aux_stream") = true,
+    py::arg("use_lora") = true
+)
+.def("set_router", &BC_BlockSparseMLP::set_router,
+    py::arg("gate"),
+    py::arg("bias"),
+    py::arg("scaling_factor"),
+    py::arg("gate_t"),
+    py::arg("act_fn"),
+    py::arg("gate_i8"),
+    py::arg("gate_sb"),
+    py::arg("mode") = 0,
+    py::arg("per_expert_scale") = py::none()
+)
+.def("run_bszN_routed", &BC_BlockSparseMLP::run_bszN_routed,
+    py::arg("y"),
+    py::arg("scores"),
+    py::arg("selected_experts"),
+    py::arg("routing_weights"),
+    py::arg("use_lora") = true
+)
 .def("run_single_expert", &BC_BlockSparseMLP::run_single_expert)
 .def("run_single_expert_dq", &BC_BlockSparseMLP::run_single_expert_dq);

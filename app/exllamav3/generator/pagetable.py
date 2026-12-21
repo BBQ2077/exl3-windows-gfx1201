@@ -20,10 +20,24 @@ from ..tokenizer.mm_embedding import FIRST_MM_EMBEDDING_INDEX
 from ..util import profile_opt
 
 
-def _tensor_blake2b_checksum(tensor: torch.Tensor, prev_hash: bytes | None) -> bytes:
+def cache_salt_hash(cache_salt: str | None) -> bytes | None:
+    if not cache_salt:
+        return None
+    hasher = hashlib.blake2b(digest_size = 16)
+    hasher.update(b"cache_salt\0")
+    hasher.update(cache_salt.encode("utf-8"))
+    return hasher.digest()
+
+def _tensor_blake2b_checksum(
+    tensor: torch.Tensor,
+    prev_hash: bytes | None,
+    salt_hash: bytes | None = None,
+) -> bytes:
     hasher = hashlib.blake2b(digest_size = 16)
     if prev_hash is not None:
         hasher.update(prev_hash)
+    elif salt_hash is not None:
+        hasher.update(salt_hash)
     hasher.update(tensor.numpy().tobytes())
     return hasher.digest()
 
@@ -80,6 +94,10 @@ class CachePage:
     # only meaningful within this process (see Sequence.allocate_pages), so the disk tier does not keep the page
     persistable: bool = True
 
+    # Optional tenant cache-salt digest applied to root (page 0) hashing so different salts never share pages
+    salt_hash: bytes | None = None
+    salt_hash_revert: bytes | None = None
+
     def __repr__(self):
         return (
             f"CachePage: idx = {self.page_index}, ref_count = {self.ref_count}, "
@@ -113,6 +131,7 @@ class CachePage:
     def backup(self):
         self.phash_revert = self.phash
         self.prev_hash_revert = self.prev_hash
+        self.salt_hash_revert = self.salt_hash
         self.access_serial_revert = self.access_serial
         self.kv_position_revert = self.kv_position
         self.can_revert = True
@@ -122,6 +141,7 @@ class CachePage:
         assert self.can_revert
         self.phash = self.phash_revert
         self.prev_hash = self.prev_hash_revert
+        self.salt_hash = self.salt_hash_revert
         self.access_serial = self.access_serial_revert
         self.kv_position = self.kv_position_revert
         self.can_revert = False
@@ -146,6 +166,7 @@ class CachePage:
         self.ref_count += 1
         self.access_serial = serial
         self.prev_hash = None
+        self.salt_hash = None
         self.can_revert = False
         self.kv_position = 0
 
@@ -160,6 +181,7 @@ class CachePage:
         self.ref_count += 1
         self.access_serial = serial
         self.prev_hash = None
+        self.salt_hash = None
         self.kv_position = 0
 
     # Decrease reference count
@@ -172,6 +194,8 @@ class CachePage:
             if self.phash in self.pagetable.referenced_pages or self.phash in self.pagetable.unreferenced_pages:
                 self.phash = _randomhash()
                 self.prev_hash = None
+                self.salt_hash = None
+                self.kv_position = 0
             assert self.phash not in self.pagetable.unreferenced_pages
             self.pagetable.unreferenced_pages[self.phash] = self
 
@@ -181,6 +205,7 @@ class CachePage:
         del self.pagetable.unreferenced_pages[self.phash]
         self.phash = _randomhash()
         self.prev_hash = None
+        self.salt_hash = None
         self.kv_position = 0
         self.can_revert = False
         self.sequence[:, :] = 0
@@ -190,7 +215,7 @@ class CachePage:
     # Update hash
     def update_hash(self, newhash = None):
         if newhash is None:
-            newhash = tensor_hash_checksum(self.sequence, self.prev_hash)
+            newhash = tensor_hash_checksum(self.sequence, self.prev_hash, self.salt_hash)
         assert self.ref_count > 0
         assert self.kv_position == PAGE_SIZE
         del self.pagetable.referenced_pages[self.phash]
@@ -207,14 +232,16 @@ class CachePage:
         assert self.phash not in self.pagetable.referenced_pages
         self.pagetable.referenced_pages[self.phash] = self
         self.prev_hash = None
+        self.salt_hash = None
         self.kv_position = 0
 
 
 class Sequence:
 
-    def __init__(self, ids: torch.Tensor, seq_ids: torch.Tensor):
+    def __init__(self, ids: torch.Tensor, seq_ids: torch.Tensor, salt_hash: bytes | None = None):
         self.input_ids = SeqTensor.from_tensor(ids, seq_dim = -1)
         self.sequence_ids = SeqTensor.from_tensor(seq_ids, seq_dim = -1)
+        self.salt_hash = salt_hash
         self.kv_position = 0
         self.page_hashes = None
         self.max_cached_pages = None
@@ -236,6 +263,10 @@ class Sequence:
         # the prev_hidden shift in update_kv_from_target. None until first prefill chunk runs.
         self.mtp_carry_hidden = None
 
+        # SoloSpec soft-embedding carry — (ids (L, K), weights (L, K)) from the previous verifier
+        # pass's unverified tail, fed into positions 1..L of the next draft block.
+        self.solospec_carry = None
+
 
     def prepare(self, has_prefix_token: bool, max_new_tokens: int):
         self.page_hashes = []
@@ -251,7 +282,7 @@ class Sequence:
             # TODO: profile/optimize hash function
             page_ids = self.sequence_ids.torch_slice(i * PAGE_SIZE, (i + 1) * PAGE_SIZE)
             assert page_ids.shape[-1] == PAGE_SIZE
-            r_hash = tensor_hash_checksum(page_ids, r_hash)
+            r_hash = tensor_hash_checksum(page_ids, r_hash, self.salt_hash if i == 0 else None)
             self.page_hashes.append(r_hash)
             unique_hashes.add(r_hash)
 
@@ -290,7 +321,14 @@ class Sequence:
 
         # Allocate pages in KV cache, limit prefix caching to available recurrent states
         self.allocated_pages, self.kv_position, cached_pages, non_sequential_pages = \
-            pagetable.allocate_pages(page_hashes, new_unique_pages, recurrent_pages, protected_hashes, restore_limit)
+            pagetable.allocate_pages(
+                page_hashes,
+                new_unique_pages,
+                recurrent_pages,
+                protected_hashes,
+                restore_limit,
+                salt_hash = self.salt_hash,
+            )
 
         # A page's hash fixes its whole chain, so every sequence that claims the page computes the same flag
         for i, page in enumerate(self.allocated_pages):
@@ -556,7 +594,8 @@ class PageTable:
         new_unique_pages: int,
         recurrent_pages: list[int] | None,
         protected_hashes: set | None = None,
-        restore_limit: int | None = None
+        restore_limit: int | None = None,
+        salt_hash: bytes | None = None,
     ):
         """
         Allocate physical cache pages for one sequence.
@@ -611,6 +650,7 @@ class PageTable:
                 else:
                     op = next_evictable()
                     op.add_ref_clear(self.access_serial, h)
+                    op.salt_hash = salt_hash if lp == 0 else None
                     tier = self.cpu_tier
                     if tier is not None and (restore_limit is None or lp < restore_limit):
                         entry = None
@@ -641,7 +681,9 @@ class PageTable:
             # preceding page completes during generation, but when a requeued job resumes on a fully cached
             # prompt that moment lies in the previous round, and without the link every requeue round would
             # start a new root, fragmenting the sequence's chain for eviction and defragmentation purposes.
-            if prev is not None and prev.kv_position == PAGE_SIZE:
+            if prev is None:
+                op.salt_hash = salt_hash
+            elif prev.kv_position == PAGE_SIZE:
                 op.prev_hash = prev.phash
             allocated_pages.append(op)
             prev = op
@@ -842,15 +884,21 @@ class PageTable:
             hashes.add(page.phash)
         p_assert(len(hashes) == self.max_pages)
 
-        # Check individual hashes
+        # Check individual hashes and salt_hash invariants
         for page in self.all_pages:
+            if page.prev_hash is not None:
+                p_assert(page.salt_hash is None)
             if page.kv_position == PAGE_SIZE and page.phash[:8] != b'\x00\x00\x00\x00\x00\x00\x00\x00':
-                h = tensor_hash_checksum(page.sequence, page.prev_hash)
+                h = tensor_hash_checksum(page.sequence, page.prev_hash, page.salt_hash)
                 p_assert(page.phash == h)
 
         # Check job sequences
         for job in active_jobs:
             for seq in job.sequences:
+                if seq.allocated_pages:
+                    p_assert(seq.allocated_pages[0].salt_hash == seq.salt_hash)
+                    for page in seq.allocated_pages[1:]:
+                        p_assert(page.salt_hash is None)
                 k, j = 0, 0
                 while j < seq.kv_position:
                     i, j = j, min(j + PAGE_SIZE, seq.kv_position)
@@ -1061,6 +1109,7 @@ class PageTable:
                     buffer = get_buffer(cache[0].shape, cache.device, cache.dtype)
                     all_rotations = get_all_rotations(cache.device)
                     ext.cache_rotate(cache, all_rotations, buffer)
+                c.pages_rewritten()
 
         # Write new page indices
         for page in self.all_pages:
@@ -1090,3 +1139,15 @@ class PageTable:
             torch.cuda.synchronize()
             elapsed = time.time() - time_begin
             print(f"Defrag latency: {elapsed:.5f} s")
+
+
+def prev_ids(seqs: list, positions: list, n: int) -> torch.Tensor:
+    """(len(seqs), n) ids ending right before each sequence's position, -1 where the sequence has
+    fewer: the context a forward from that position hashes its first tokens with (Model caps
+    "prev_ids")"""
+    out = torch.full((len(seqs), n), -1, dtype = torch.long)
+    for i, (seq, pos) in enumerate(zip(seqs, positions)):
+        a = max(0, pos - n)
+        if pos > a:
+            out[i, n - (pos - a):] = seq.sequence_ids.torch_slice(a, pos).view(-1)
+    return out

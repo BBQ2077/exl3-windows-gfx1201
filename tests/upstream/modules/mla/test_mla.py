@@ -77,13 +77,17 @@ def build_exl3_nope(directory, device, H = 16, hidden = 1024, kv_lora = 512, nop
 
 
 @pytest.mark.parametrize("nope", [128, 256])
-def test_mla_nope_decode_matches_prefill(tmp_path, device, nope):
+def test_mla_nope_decode_matches_prefill(tmp_path, device, nope, monkeypatch):
     """Kimi Linear: pe dims present but never rotated. The decode graph used to require a rope instance whenever
     qk_rope_head_dim > 0 (and its C++ ran the rope stage unconditionally, which raises on a rope-less module), so
     this configuration silently fell back to the dispatch path. Now the graph must run, agree with the dispatch
     decode path at fp16 noise, and both must agree with the prefill path. NoPE 256 is the GLM-5.3 head width,
     whose AOT absorb kernel miscompiled on gfx1100 without the JIT's pointer specialization."""
     import exllamav3.modules.attention_fn.bc_mla as bcm
+    import exllamav3.modules.quant.exl3 as qexl3
+    # The 600-row prefill would take the int8 prefill GEMM where it is on by default (gfx11 / gfx12, sm80+), whose
+    # activation quantization alone is ~2e-2 here: compare the decode paths against the fp16 GEMM instead
+    monkeypatch.setattr(qexl3, "int8_prefill_mode", 0)
     module = build_exl3_nope(tmp_path, device, nope = nope, seed = 13)
     bsz, S = 2, 300
     # Random trellis weights decode to O(1) entries, so a small input keeps the scores O(1)
@@ -407,3 +411,32 @@ def test_mla_kv_b_export_roundtrip(tmp_path, device):
     want = t[f"{key}.kv_b_proj.weight"]
     assert got.shape == want.shape
     assert torch.equal(got.cpu().half(), want.cpu().half()), "kv_b reconstruction differs"
+
+
+def test_mla_frequency_table_rescaled(tmp_path, device):
+    """A model whose layer types rotate with different bases hands every layer one per-token frequency table
+    (three-axis positions). A layer told which base the table was built with must give what it gives for a
+    table built with its own, and something else if it is not told."""
+    from exllamav3.util.rope import RopeSettings, RopeStyle, RoPE
+    from testlib.mla import mla_weights
+
+    S = 96
+    t = mla_weights(seed = 61)
+    other = RopeSettings(head_dim = 64, rope_theta = 1e7, rope_style = RopeStyle.NEOX)
+    plain = load_mla(t, tmp_path / "plain", device)
+    told = load_mla(t, tmp_path / "told", device, table_rope_settings = other)
+
+    # (own generator: the tests after this one draw their inputs from the device's)
+    g = torch.Generator(device = "cpu").manual_seed(1)
+    x = (torch.randn((1, S, plain.hidden_size), generator = g) * 0.5).half().to(device)
+    # a position per token and frequency, as the axes of an image interleave over the frequencies
+    pos = torch.randint(0, 400, (S, 32), generator = g).float().to(device)
+    own = (pos * plain.rope.inv_freq).contiguous()
+    foreign = (pos * RoPE(device, other).inv_freq).contiguous()
+
+    def run(module, table):
+        return module.forward(x, {"attn_mode": "flash_attn_nc", "inv_freq": table})
+
+    ref = run(plain, own)
+    assert rel_err(run(told, foreign), ref) < 2e-3
+    assert rel_err(run(plain, foreign), ref) > 5e-2

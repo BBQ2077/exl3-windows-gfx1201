@@ -11,6 +11,7 @@ import itertools
 from ..util import Timer
 from ..ext import exllamav3_ext as ext
 from functools import cached_property
+from contextlib import contextmanager, ExitStack
 import time
 
 MAX_DEFERRED_LOAD_CHUNK = 4*1024**2
@@ -49,6 +50,7 @@ def convert_dtype(dt: str):
     elif dt == "BF16": return torch.bfloat16, None, 2
     elif dt == "F32": return torch.float, np.float32, 4
     elif dt == "F8_E4M3": return torch.float8_e4m3fn, None, 1
+    elif dt == "F8_E5M2": return torch.float8_e5m2, None, 1
     elif dt == "U8": return torch.uint8, np.uint8, 1
     else:
         raise ValueError(f"Unknown dtype {dt}")
@@ -366,7 +368,6 @@ class DiskTensorHandle:
         sidx = idx[order].tolist()
         out_flat = out.view(n, -1)
         rb = self.row_bytes
-        run_start = 0
         j = 0
         try:
             while j < n:
@@ -560,6 +561,9 @@ class SafetensorsCollection:
         only_serializable: bool = False
     ) -> dict:
         assert self.new_tensors is None
+        # The prefix names a module ("vision_model"); with a trailing separator the trie lookup below
+        # would ask for "vision_model.." and silently match nothing (the pre-trie search accepted both)
+        prefix = prefix.rstrip(".")
         if prefix in self.tensor_file_map:
             keys = [prefix]
         else:
@@ -690,11 +694,18 @@ class SafetensorsCollection:
     ARENA_MAX_OPEN = 8             # open (partially filled) blocks kept per device
     ARENA_PRUNE = 4096             # remaining bytes below which a block counts as full
 
-    def release_arena(self):
-        """Drop the open-block list. Blocks stay alive exactly as long as tensors sliced from
-        them do; the list itself would otherwise keep partially filled blocks resident after
-        their tensors are gone (model unload)"""
-        self.arena = {}
+    def release_arena(self, device: int | None = None):
+        """Drop the open-block list (for one CUDA device, or all). Blocks stay alive exactly as
+        long as tensors sliced from them do; the list itself would otherwise keep partially filled
+        blocks resident after their tensors are gone (model unload or autosplit rollback)"""
+        if device is None:
+            self.arena = {}
+            self.arena_snapshot = None
+        else:
+            self.arena.pop(device, None)
+            snap = getattr(self, "arena_snapshot", None)
+            if snap is not None:
+                snap.pop(device, None)
 
 
     def _arena_alloc(self, shape, dtype: torch.dtype, device: torch.device, zeros: bool, enabled: bool = True):
@@ -970,6 +981,7 @@ class SafetensorsCollection:
         for h in self.disk_handles:
             h.close()
         self.disk_handles = []
+        self.arena_snapshot = None
 
 
     @cached_property
@@ -1000,9 +1012,10 @@ class SafetensorsCollection:
         self.arena_snapshot = {d: [(e[0], e[1]) for e in blocks] for d, blocks in self.arena.items()}
 
 
-    def end_deferred_load(self):
+    def end_deferred_load(self, keep_snapshot: bool = False):
         assert self.deferred_mode
-        self.arena_snapshot = None
+        if not keep_snapshot:
+            self.arena_snapshot = None
 
         with (Timer() as timer):
 
@@ -1050,6 +1063,23 @@ class SafetensorsCollection:
         self.deferred_file_index = {}
         self.deferred_keep = []
         self.deferred_finalize = []
+
+
+    @contextmanager
+    def eager_load(self):
+        """Load immediately inside an open deferred-load bracket, for tensors whose values are
+        read before the bracket closes (a deferred fill would land after that read). A no-op
+        outside a bracket"""
+        prev = self.deferred_mode
+        self.deferred_mode = False
+        try:
+            yield
+        finally:
+            self.deferred_mode = prev
+
+
+    def commit_deferred_load(self):
+        self.arena_snapshot = None
 
 
     def abort_deferred_load(self):
@@ -1168,6 +1198,7 @@ class VariantSafetensorsCollection(SafetensorsCollection):
         prefix: str,
         only_serializable: bool = False
     ) -> dict:
+        prefix = prefix.rstrip(".")
         if prefix in self.main.tensor_file_map:
             keys = [prefix]
         else:
@@ -1259,9 +1290,22 @@ class VariantSafetensorsCollection(SafetensorsCollection):
             stc.begin_deferred_load(arena)
 
 
-    def end_deferred_load(self):
+    def end_deferred_load(self, keep_snapshot: bool = False):
         for stc in [s for _, _, s in self.stcs] + [self.main]:
-            stc.end_deferred_load()
+            stc.end_deferred_load(keep_snapshot = keep_snapshot)
+
+
+    def commit_deferred_load(self):
+        for stc in [s for _, _, s in self.stcs] + [self.main]:
+            stc.commit_deferred_load()
+
+
+    @contextmanager
+    def eager_load(self):
+        with ExitStack() as stack:
+            for stc in [s for _, _, s in self.stcs] + [self.main]:
+                stack.enter_context(stc.eager_load())
+            yield
 
 
     def abort_deferred_load(self):
@@ -1269,6 +1313,6 @@ class VariantSafetensorsCollection(SafetensorsCollection):
             stc.abort_deferred_load()
 
 
-    def release_arena(self):
+    def release_arena(self, device: int | None = None):
         for stc in [s for _, _, s in self.stcs] + [self.main]:
-            stc.release_arena()
+            stc.release_arena(device)

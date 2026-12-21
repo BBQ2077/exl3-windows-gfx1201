@@ -17,6 +17,7 @@ import os
 import torch
 
 _limit = {}
+_cap = {}
 # Test override: pretend the device grants at most this many bytes, to exercise the ladders on
 # any GPU (the picks then reflect this device's footprints, not the smaller device's)
 _env_limit = int(os.environ.get("EXL3_TRITON_SMEM_LIMIT", "0") or "0")
@@ -34,6 +35,15 @@ class NoFittingConfig(RuntimeError):
 def _dev_index(device) -> int:
     idx = device.index if hasattr(device, "index") else device
     return torch.cuda.current_device() if idx is None else idx
+
+
+def device_capability(device) -> tuple[int, int]:
+    """Cached compute capability (major, minor) for a CUDA/ROCm device."""
+    idx = _dev_index(device)
+    cap = _cap.get(idx)
+    if cap is None:
+        cap = _cap[idx] = torch.cuda.get_device_capability(idx)
+    return cap
 
 
 def smem_limit(device) -> int:
@@ -64,7 +74,7 @@ def pick_config(device, name: str, key, candidates, probe):
     """
     idx = _dev_index(device)
     limit = smem_limit(idx)
-    full_key = (torch.cuda.get_device_capability(idx), limit, name, key)
+    full_key = (device_capability(idx), limit, name, key)
     cfg = _picks.get(full_key, ...)
     if cfg is None:
         raise NoFittingConfig(f"{name}: no tile configuration fits the device's {limit} B of dynamic shared memory")
@@ -83,6 +93,71 @@ def pick_config(device, name: str, key, candidates, probe):
         f"{name}: no tile configuration fits the device's {limit} B of dynamic shared memory "
         f"(the smallest candidate needs {need} B)"
     )
+
+
+def pick_fastest_config(device, name: str, key, candidates, probe, bench):
+    """Fastest shared-memory-fitting config in `candidates`, measured once per (arch, limit, name, key).
+
+    probe(cfg) compiles the kernel without launching it and returns shared memory in bytes.
+    bench(cfg) launches the kernel once on the caller's live (read-only input, idempotent output)
+    arguments. All fitting candidates are timed on CUDA events (1 warmup + 2 timed launches) and
+    the winner is cached in `_picks`, eliminating hand-tuned per-architecture tile guess tables.
+    Falls back to the first fitting candidate if called during CUDA graph capture.
+    """
+    idx = _dev_index(device)
+    limit = smem_limit(idx)
+    full_key = (device_capability(idx), limit, name, key)
+    cfg = _picks.get(full_key, ...)
+    if cfg is None:
+        raise NoFittingConfig(f"{name}: no tile configuration fits the device's {limit} B of dynamic shared memory")
+    if cfg is not ...:
+        return cfg
+
+    fitting = []
+    last_need = None
+    for cand in candidates:
+        need = probe(cand)
+        last_need = need
+        if need <= limit:
+            fitting.append((cand, need))
+        elif _debug:
+            print(f" -- smem: {name} {key} config {cand}: {need} B (over {limit} B)", flush = True)
+
+    if not fitting:
+        _picks[full_key] = None
+        raise NoFittingConfig(
+            f"{name}: no tile configuration fits the device's {limit} B of dynamic shared memory "
+            f"(the smallest candidate needs {last_need} B)"
+        )
+
+    if len(fitting) == 1 or torch.cuda.is_current_stream_capturing():
+        best = fitting[0][0]
+        if _debug:
+            print(f" -- smem: {name} {key} config {best}: {fitting[0][1]} B (only fit / capture)", flush = True)
+        _picks[full_key] = best
+        return best
+
+    best_cfg = fitting[0][0]
+    best_ms = float("inf")
+    s_ev = torch.cuda.Event(enable_timing = True)
+    e_ev = torch.cuda.Event(enable_timing = True)
+    for cand, need in fitting:
+        bench(cand)
+        s_ev.record()
+        bench(cand)
+        bench(cand)
+        e_ev.record()
+        e_ev.synchronize()
+        ms = s_ev.elapsed_time(e_ev) * 0.5
+        if _debug:
+            print(f" -- smem: {name} {key} config {cand}: {need} B, {ms:.3f} ms", flush = True)
+        if ms < best_ms:
+            best_ms = ms
+            best_cfg = cand
+    if _debug:
+        print(f" -- smem: {name} {key} -> picked {best_cfg} ({best_ms:.3f} ms)", flush = True)
+    _picks[full_key] = best_cfg
+    return best_cfg
 
 
 def shared_bytes(kernel, args, **kwargs) -> int:

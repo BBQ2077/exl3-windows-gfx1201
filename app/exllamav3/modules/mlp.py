@@ -1,58 +1,38 @@
 from __future__ import annotations
 from typing_extensions import override
+import os
 import torch
 import torch.nn.functional as F
 from torch import nn
 from ..model.config import Config
 from ..util.tensor import to2
 from . import Module, Linear
+from .linear import has_runtime_lora, lora_graphed, lora_epoch
 from ..ext import exllamav3_ext as ext
 from ..constants import MAX_MLP_INTERMEDIATE
 from ..model.model_tp_alloc import TPAllocation
 from .multilinear import MultiLinear
+from .quant.exl3 import LinearEXL3
 from ..util.tensor import g_tensor_cache
-import os
 
-MAX_BSZN = 8  # must match MAX_BSZN in exllamav3_ext/libtorch/mlp.h and block_sparse_mlp.py
+_FUSED_INT8_ACT_IDS = {"silu": 0, "gelu": 1, "relu2": 2}
 
-# Rows (bsz * q_len) the graphed GatedMLP path (BC_GatedMLP.run_bszN) takes; sizes its static scratch.
-# Must match MLP_MAX_ROWS in exllamav3_ext/libtorch/mlp.h. A batched speculative verify is
-# bsz x (draft + 1) rows (4 x 8 = 32); above the limit the eager path runs.
-# EXL3_BC_MLP_MAX_ROWS lowers the limit (8 is the previous behaviour)
-MLP_MAX_ROWS = 32
-_bc_mlp_max_rows = max(1, min(int(os.environ.get("EXL3_BC_MLP_MAX_ROWS", MLP_MAX_ROWS)), MLP_MAX_ROWS))
+# Prefill internal sub-chunk size (tokens across batch) for bounding intermediate gate/up/act
+# scratch in MLP / GatedMLP on large chunks; 0 disables
+_mlp_sub_chunk = int(os.environ.get("EXL3_PREFILL_SUB_CHUNK", "4096"))
 
-# Forward controls that Linear.forward / LinearEXL3.forward act on per projection (H capture, output
-# sensitivity capture, projection overrides, forced reconstruction); the fused paths (BC graphs, fused
-# gate+up mgemm) call the kernels directly and would silently skip them
+# Rows the statics of the one-call decode paths are sized for (BC_GatedMLP, BC_BlockSparseMLP). Has to match
+# MAX_BSZN in exllamav3_ext/libtorch/mlp.h on every backend.
+MAX_BSZN = 32
+_raw = os.environ.get("EXL3_BC_MLP_MAX_ROWS", "").strip()
+_bc_mlp_max_rows = max(1, min(int(_raw), MAX_BSZN)) if _raw else MAX_BSZN
+del _raw
+
+# Forward controls acted on by Linear.forward that fused BC_GatedMLP would skip
 _PER_PROJECTION_PARAMS = ("capture", "capture_sens", "quant_preserve", "ovr", "reconstruct")
 
 
-def _plain_linear(linear, trim_ok: bool = False) -> bool:
-    """True when Linear.forward adds nothing around the quantized matmul: no LoRA adapter, no
-    output scales or softcap, and (unless the fused path does its own exact-width copy, trim_ok) no
-    padded-output trim. LoRA can be attached after load, so this is checked per forward."""
-    return (
-        not linear.lora_a_tensors and
-        linear.pre_scale == 1.0 and linear.post_scale == 1.0 and linear.softcap == 0.0 and
-        (trim_ok or not (linear.trim_padded_out and linear.out_features != linear.out_features_unpadded))
-    )
-
-
-def _fusable(params: dict, linears, trim_ok: bool = False) -> bool:
-    """May the projections run through a fused path (BC graph or fused gate+up mgemm)? Runs on every
-    MLP forward, so plain loops rather than any()/all() over generators"""
-    if params:
-        for k in _PER_PROJECTION_PARAMS:
-            if k in params:
-                return False
-    for l in linears:
-        if not _plain_linear(l, trim_ok):
-            return False
-    return True
-
-
-def gated_act_slopes(activation_fn: str, g: torch.Tensor, u: torch.Tensor, act_limit: float):
+def gated_act_slopes(activation_fn: str, g: torch.Tensor, u: torch.Tensor, act_limit: float, act_limit2: float = 0.0):
     """
     Slopes of the gated activation a = act(g) * u with respect to u and to g, elementwise in fp32, following
     the activation kernels including their clamps. Returns (da/du, da/dg), or None for an activation without
@@ -60,6 +40,14 @@ def gated_act_slopes(activation_fn: str, g: torch.Tensor, u: torch.Tensor, act_l
     """
     g = g.float()
     u = u.float()
+
+    if activation_fn == "swiglu_softcap":
+        # softcap(g, c_g) * sigmoid(g) * softcap(u, c_u), softcap(x, c) = c * tanh(x / c)
+        tg, tu = torch.tanh(g / act_limit), torch.tanh(u / act_limit2)
+        sg = torch.sigmoid(g)
+        du = act_limit * tg * sg * (1.0 - tu * tu)
+        dg = ((1.0 - tg * tg) * sg + act_limit * tg * sg * (1.0 - sg)) * act_limit2 * tu
+        return du, dg
 
     if activation_fn == "swiglu_oai":
         free_g = free_u = None
@@ -110,6 +98,7 @@ def capture_out_sensitivity(
     activation_fn: str,
     act_limit: float,
     weights: torch.Tensor | None = None,
+    act_limit2: float = 0.0,
 ):
     """
     Accumulate, per intermediate channel of a gated MLP, how strongly the MLP's output responds to an error in
@@ -128,7 +117,7 @@ def capture_out_sensitivity(
         optional weight per row (routing weights of a block-sparse MLP)
     """
     n = g.shape[-1]
-    slopes = gated_act_slopes(activation_fn, g.reshape(-1, n), u.reshape(-1, n), act_limit)
+    slopes = gated_act_slopes(activation_fn, g.reshape(-1, n), u.reshape(-1, n), act_limit, act_limit2)
     if slopes is None:
         return
     rows = g.numel() // n
@@ -150,6 +139,63 @@ def capture_out_sensitivity(
             }
         acc["sum"] += c.double().square().sum(dim = 0)
         acc["count"] += rows
+
+
+def capture_out_sensitivity_batched(
+    capture: dict,
+    gates: list,
+    ups: list,
+    downs: list,
+    g: torch.Tensor,
+    u: torch.Tensor,
+    expert_ids: torch.Tensor,
+    counts: list[int],
+    activation_fn: str,
+    act_limit: float,
+    weights: torch.Tensor,
+    act_limit2: float = 0.0,
+):
+    """
+    Batched equivalent of capture_out_sensitivity over only the routed rows of a group of experts:
+    g, u: (total_routed, n) concatenated routed outputs; expert_ids: (total_routed,) local slot
+    index in [0, len(gates)); counts: number of routed rows per slot; weights: (total_routed,)
+    routing weights. Runs gated_act_slopes once over only the routed rows and reduces per expert
+    with index_add_, preserving exact counts, accumulator schema, and never-routed omissions.
+    """
+    if g.numel() == 0:
+        return
+    n = g.shape[-1]
+    slopes = gated_act_slopes(activation_fn, g.reshape(-1, n), u.reshape(-1, n), act_limit, act_limit2)
+    if slopes is None:
+        return
+    num_e = len(gates)
+    w = weights.float().view(-1, 1)
+    dn_cache = {}
+    for linears, c in zip((ups, gates), slopes):
+        active = [(j, linears[j], counts[j]) for j in range(num_e)
+                  if counts[j] > 0 and linears[j] is not None and linears[j].qmap is not None]
+        if not active:
+            continue
+        c = torch.nan_to_num(c * w, nan = 0.0, posinf = 0.0, neginf = 0.0)
+        sums = torch.zeros((num_e, n), dtype = torch.double, device = g.device)
+        sums.index_add_(0, expert_ids, c.double().square())
+        dst_list = []
+        src_list = []
+        for j, linear, cnt in active:
+            acc = capture.get(linear.key)
+            if acc is None:
+                dn = dn_cache.get(j)
+                if dn is None:
+                    dn = dn_cache[j] = downs[j].inner.get_weight_tensor()[:n].float().square().sum(dim = 1).double().to(g.device)
+                acc = capture[linear.key] = {
+                    "sum": torch.zeros(n, dtype = torch.double, device = g.device),
+                    "count": 0,
+                    "down": dn,
+                }
+            dst_list.append(acc["sum"])
+            src_list.append(sums[j])
+            acc["count"] += cnt
+        torch._foreach_add_(dst_list, src_list)
 
 
 def merge_out_sensitivity(capture: dict, other: dict):
@@ -188,6 +234,7 @@ class MLP(Module):
         qmap: str | None = None,
         out_dtype: torch.dtype = None,
         activation_fn: str = "silu",
+        act_limit: float = 0.0,
         intermediate_split_size: int | None = MAX_MLP_INTERMEDIATE,
         interm_dtype: torch.dtype = None,
         pad_to = 128,
@@ -204,6 +251,7 @@ class MLP(Module):
         self.out_dtype = out_dtype
         self.interm_dtype = interm_dtype
         self.activation_fn = activation_fn
+        self.act_limit = act_limit
         self.intermediate_size = intermediate_size
         self.intermediate_split_size = intermediate_split_size
         self.out_size = out_size or hidden_size
@@ -304,12 +352,18 @@ class MLP(Module):
             case "gelu_exact": self.activation_fn_call = F.gelu
             case "quick_gelu": self.activation_fn_call = lambda x: x * torch.sigmoid(1.702 * x)
             case "relu2": self.activation_fn_call = lambda x: torch.square(F.relu(x))
+            case "clamped_relu2":
+                c = float(act_limit) if act_limit else 16.0
+                self.activation_fn_call = lambda x, _c = c: torch.square(F.relu(_c * torch.tanh(x.float() / _c))).to(x.dtype)
             case "xielu": self.activation_fn_call = self.act_xielu
 
         self.tp_reduce = False
 
         self.bc = None
         self.bsz1_pa_args = []
+        # Runtime LoRA routing, refreshed when an adapter is attached or detached
+        self._lora_epoch = -1
+        self._lora_bc = True
 
 
     @override
@@ -346,7 +400,7 @@ class MLP(Module):
         if (
             device != torch.device("cpu") and
             self.num_slices == 1 and
-            self.activation_fn in ("silu", "gelu", "relu2") and
+            self.activation_fn in ("silu", "gelu", "relu2", "clamped_relu2") and
             self.interm_dtype in (None, torch.half) and
             self.ups[0].quant_type == "exl3" and self.ups[0].inner.bc is not None and
             self.downs[0].quant_type == "exl3" and self.downs[0].inner.bc is not None
@@ -368,6 +422,7 @@ class MLP(Module):
             if down0.out_features != self.out_size:
                 yp = g_tensor_cache.get(device, (1, down0.out_features), self.out_dtype or torch.half, "mlp_yp")
 
+            bc_act_limit = (float(self.act_limit) if self.act_limit else 16.0) if self.activation_fn == "clamped_relu2" else 0.0
             self.bc = ext.BC_MLP(
                 xp = xp,
                 u = u,
@@ -378,9 +433,10 @@ class MLP(Module):
                 act_relu2 = self.activation_fn == "relu2",
                 up = up0.inner.bc,
                 down = down0.inner.bc,
-                act_limit = 0.0,
+                act_limit = bc_act_limit,
                 hidden_size = self.hidden_size,
                 out_size = self.out_size,
+                act_clamped_relu2 = self.activation_fn == "clamped_relu2",
             )
 
 
@@ -420,6 +476,12 @@ class MLP(Module):
         return y
 
 
+    def _lora_refresh(self):
+        # The graphed decode path needs the up/down adapters handed to the C++ linears
+        # (lora_graphed syncs them); recomputed only when an adapter was attached or detached
+        self._lora_epoch = lora_epoch.value
+        self._lora_bc = lora_graphed(*self.ups, *self.downs)
+
     @override
     def forward(
         self,
@@ -430,24 +492,54 @@ class MLP(Module):
 
         # Fused C++ path for single-token decode, replayed through an internal CUDA graph from
         # the third invocation on
+        if self._lora_epoch != lora_epoch.value:
+            self._lora_refresh()
         bsz, q_len, _ = x.shape
-        # The single captured graph bakes in the output dtype, so only the module's own dtype takes it
+        use_lora = params.get("use_lora", True)
+        out_dt = out_dtype or self.out_dtype
         if (
             self.bc is not None and bsz == 1 and q_len == 1 and
-            x.dtype == torch.float16 and x.is_contiguous() and
-            (out_dtype is None or out_dtype == self.out_dtype) and
-            _fusable(params, (self.ups[0], self.downs[0]), trim_ok = True)   # BC_MLP stages padded dims itself
+            x.dtype == torch.float16 and x.is_contiguous() and (self._lora_bc or not use_lora) and
+            out_dt == self.out_dtype and
+            not any(k in params for k in _PER_PROJECTION_PARAMS)
         ):
-            d = torch.empty((bsz, q_len, self.out_size), dtype = out_dtype or self.out_dtype, device = x.device)
-            self.bc.run_bsz1(x, d)
+            d = torch.empty((bsz, q_len, self.out_size), dtype = out_dt, device = x.device)
+            self.bc.run_bsz1(x, d, use_lora)
             if self.tp_reduce:
                 self.tp_collect(params["backend"], d)
             return to2(d, out_dtype, self.out_dtype)
 
         qs = params.get("q_mlp_slice")
         r = [qs] if qs is not None else range(0, self.num_slices)
-        d = None
+        rows = bsz * q_len
+        sub = _mlp_sub_chunk
+        if (
+            sub > 0 and rows > sub and self.num_slices > 0 and
+            "capture" not in params and "capture_sens" not in params
+        ):
+            x2 = x.reshape(1, rows, x.shape[-1])
+            if not x2.is_contiguous():
+                x2 = x2.contiguous()
+            d = None
+            for r0 in range(0, rows, sub):
+                r1 = min(r0 + sub, rows)
+                d_sub = self._forward_slices(x2[:, r0:r1], params, r)
+                if d is None:
+                    d = torch.empty((1, rows, d_sub.shape[-1]), dtype = d_sub.dtype, device = d_sub.device)
+                d[:, r0:r1].copy_(d_sub)
+                del d_sub
+            d = d.view(bsz, q_len, -1)
+        else:
+            d = self._forward_slices(x, params, r)
 
+        if self.tp_reduce:
+            self.tp_collect(params["backend"], d)
+
+        return to2(d, out_dtype, self.out_dtype)
+
+
+    def _forward_slices(self, x: torch.Tensor, params: dict, r) -> torch.Tensor:
+        d = None
         for s in r:
             u = self.ups[s].forward(x, params)
             # TODO: mixed precision activation kernel?
@@ -461,11 +553,7 @@ class MLP(Module):
             if d is None: d = d_
             else: d += d_
             del d_
-
-        if self.tp_reduce:
-            self.tp_collect(params["backend"], d)
-
-        return to2(d, out_dtype, self.out_dtype)
+        return d
 
 
     @override
@@ -522,6 +610,7 @@ class MLP(Module):
                 "hidden_size": self.hidden_size,
                 "intermediate_size": self.intermediate_size,
                 "activation_fn": self.activation_fn,
+                "act_limit": self.act_limit,
                 "out_dtype": self.out_dtype,
                 "interm_dtype": self.interm_dtype,
                 "intermediate_split_size": self.intermediate_split_size,
@@ -766,6 +855,10 @@ class GatedMLP(Module):
 
         self.bc = None
         self.bsz1_pa_args = []
+        # Runtime LoRA routing, refreshed when an adapter is attached or detached
+        self._lora_epoch = -1
+        self._lora_gu = False
+        self._lora_bc = True
 
 
     @override
@@ -831,10 +924,10 @@ class GatedMLP(Module):
             if mgu is not None or can_separate:
                 out_f = mgu.out_features if mgu is not None else g0.out_features
                 self.bsz1_pa_args = [
-                    (device, (2, MLP_MAX_ROWS, self.hidden_size), self.interm_dtype, "gu"),
-                    (device, (2, MLP_MAX_ROWS, out_f), self.interm_dtype, "a1"),
-                    (device, (1, MLP_MAX_ROWS, out_f), torch.half, "a2"),
-                    (device, (1, MLP_MAX_ROWS, out_f), torch.half, "down_xh"),
+                    (device, (2, MAX_BSZN, self.hidden_size), self.interm_dtype, "gu"),
+                    (device, (2, MAX_BSZN, out_f), self.interm_dtype, "a1"),
+                    (device, (1, MAX_BSZN, out_f), torch.half, "a2"),
+                    (device, (1, MAX_BSZN, out_f), torch.half, "down_xh"),
                 ]
                 self.bc = ext.BC_GatedMLP(
                     *(g_tensor_cache.get(*arg) for arg in self.bsz1_pa_args),
@@ -847,8 +940,10 @@ class GatedMLP(Module):
                     self.activation_fn == "silu",
                     self.activation_fn == "gelu",
                     self.activation_fn == "relu2",
-                    g0.inner.bc if mgu is None else None,
-                    u0.inner.bc if mgu is None else None,
+                    # gate/up handles are bound in the fused form too, for their runtime LoRA
+                    # nodes (the fused mgemm reads the pointer tables, not the handles)
+                    g0.inner.bc if g0.quant_type == "exl3" else None,
+                    u0.inner.bc if u0.quant_type == "exl3" else None,
                     self.downs[0].inner.bc,
                     self.act_limit,
                 )
@@ -885,6 +980,18 @@ class GatedMLP(Module):
         self.load_local(self.device, 0)
 
 
+    def _lora_refresh(self):
+        # The fused paths bypass Linear.forward, which is what applies a runtime LoRA. The BC
+        # graph fuses the whole MLP (gate/up/act/down) and adds the gate/up deltas before the
+        # activation and the down delta on its output itself, once the adapters are handed to
+        # the projections' C++ linears (lora_graphed syncs them); an adapter it can't take
+        # forces the slower branches. The mgemm branch adds the gate/up deltas onto its output
+        # pre-activation itself (_lora_gu), and down goes through Linear.forward. Recomputed
+        # only when an adapter was attached or detached
+        self._lora_epoch = lora_epoch.value
+        self._lora_gu = has_runtime_lora(*self.gates, *self.ups)
+        self._lora_bc = lora_graphed(*self.gates, *self.ups, *self.downs)
+
     @override
     def forward(
         self,
@@ -893,6 +1000,8 @@ class GatedMLP(Module):
         out_dtype: torch.dtype | None = None
     ) -> torch.Tensor:
         bsz, q_len, dim = x.shape
+        if self._lora_epoch != lora_epoch.value:
+            self._lora_refresh()
 
         if self.num_slices == 0:
             d = torch.zeros_like(x, dtype = self.out_dtype)
@@ -901,83 +1010,160 @@ class GatedMLP(Module):
         else:
             qs = params.get("q_mlp_slice")
             r = [qs] if qs is not None else range(0, self.num_slices)
-            d = None
-
-            for s in r:
-
-                # LoRA, per-projection forward controls and output post-processing need each
-                # projection's own Linear.forward: neither fused path (BC graph, fused gate+up
-                # mgemm) runs them, so such forwards take the unfused path below
-                fusable = _fusable(params, (self.gates[s], self.ups[s], self.downs[s]))
-
-                if (
-                    self.bc is not None and fusable and bsz * q_len <= _bc_mlp_max_rows and
-                    x.dtype == torch.float16 and x.is_contiguous() and
-                    self.downs[s].out_features == dim
-                ):
-                    d = torch.empty_like(x, dtype = out_dtype or self.out_dtype)
-                    xv = x.view(1, bsz * q_len, dim)     # local view: x itself feeds every slice
-                    self.bc.run_bszN(xv, d.view(xv.shape))
-
-                elif self.multi_gu[s] is None or bsz * q_len > 32 or not fusable:
-                    g = self.gates[s].forward(x, params)
-                    u = self.ups[s].forward(x, params)
-                    if "capture_sens" in params:
-                        capture_out_sensitivity(
-                            params["capture_sens"], self.gates[s], self.ups[s], self.downs[s],
-                            g, u, self.activation_fn, self.act_limit
-                        )
-                    a = torch.empty_like(u, dtype = torch.half) if self.interm_dtype != torch.half else u
-                    if self.interm_div != 1.0:
-                        u *= 1.0 / self.interm_div   # act(g) * u is linear in u
-                    self.activation_fn_call(g, u, a, self.act_limit)
-                    d_ = self.downs[s].forward(a, params)
-
-                    if d is None: d = d_
-                    else: d += d_
-                    del d_
-
-                else:
-                    xv = x.view(1, bsz * q_len, dim)     # local view: x itself feeds every slice
-                    guh = torch.empty((2, bsz * q_len, dim), dtype = self.interm_dtype, device = x.device)
-                    gu = torch.empty((2, bsz * q_len, self.multi_gu[s].out_features), dtype = self.interm_dtype, device = x.device)
-                    ext.exl3_mgemm(
-                        xv,
-                        self.multi_gu[s].ptrs_trellis,
-                        gu,
-                        self.multi_gu[s].ptrs_suh,
-                        guh,
-                        self.multi_gu[s].ptrs_svh,
-                        None,
-                        None,
-                        self.multi_gu[s].K,
-                        -1,
-                        self.multi_gu[s].mcg,
-                        self.multi_gu[s].mul1,
-                        -1,
-                        -1,
-                        0,
-                        1, None, None)
-                    g = gu[0].view(bsz, q_len, self.multi_gu[s].out_features)
-                    u = gu[1].view(bsz, q_len, self.multi_gu[s].out_features)
-
-                    a = torch.empty_like(u, dtype = torch.half) if self.interm_dtype != torch.half else u
-                    if self.interm_div != 1.0:
-                        u *= 1.0 / self.interm_div   # act(g) * u is linear in u
-                    self.activation_fn_call(g, u, a, self.act_limit)
-                    d_ = self.downs[s].forward(a, params)
-
-                    if d is None: d = d_
-                    else: d += d_
-                    del d_
-
-            if self.interm_div != 1.0:
-                d *= self.interm_div
+            rows = bsz * q_len
+            sub = _mlp_sub_chunk
+            if (
+                sub > 0 and rows > sub and
+                "capture" not in params and "capture_sens" not in params
+            ):
+                x2 = x.reshape(1, rows, dim)
+                if not x2.is_contiguous():
+                    x2 = x2.contiguous()
+                d = None
+                for r0 in range(0, rows, sub):
+                    r1 = min(r0 + sub, rows)
+                    d_sub = self._forward_chunk(x2[:, r0:r1], params, r, None)
+                    if d is None:
+                        d = torch.empty((1, rows, d_sub.shape[-1]), dtype = d_sub.dtype, device = d_sub.device)
+                    d[:, r0:r1].copy_(d_sub)
+                    del d_sub
+                d = d.view(bsz, q_len, -1)
+            else:
+                d = self._forward_chunk(x, params, r, out_dtype)
 
             if self.tp_reduce:
                 self.tp_collect(params["backend"], d)
 
         return to2(d, out_dtype, self.out_dtype)
+
+
+    def _forward_chunk(
+        self,
+        x: torch.Tensor,
+        params: dict,
+        r,
+        out_dtype: torch.dtype | None,
+    ) -> torch.Tensor:
+        bsz, q_len, dim = x.shape
+        d = None
+
+        use_lora = params.get("use_lora", True)
+        gu_lora = use_lora and self._lora_gu
+
+        for s in r:
+
+            out_dt = out_dtype or self.out_dtype
+            per_proj = any(k in params for k in _PER_PROJECTION_PARAMS)
+            if (
+                self.bc is not None
+                and bsz * q_len <= _bc_mlp_max_rows
+                and (self._lora_bc or not use_lora)
+                and out_dt in (torch.half, torch.float)
+                and not per_proj
+            ):
+                d = torch.empty_like(x, dtype = out_dt)
+                xv = x.view(1, bsz * q_len, dim)     # local view: x itself feeds every slice
+                self.bc.run_bszN(xv, d.view(xv.shape), use_lora)
+
+            elif self.multi_gu[s] is None or bsz * q_len > 32 or per_proj:
+                g = self.gates[s].forward(x, params)
+                u = self.ups[s].forward(x, params)
+                if "capture_sens" in params:
+                    capture_out_sensitivity(
+                        params["capture_sens"], self.gates[s], self.ups[s], self.downs[s],
+                        g, u, self.activation_fn, self.act_limit
+                    )
+
+                # Fused gated activation + input Hadamard + INT8 quant directly into down_proj,
+                # skipping the large intermediate FP16 round-trip (g/u -> act -> had_quant).
+                act_id = _FUSED_INT8_ACT_IDS.get(self.activation_fn, -1)
+                down_lin = self.downs[s]
+                down_inner = getattr(down_lin, "inner", None)
+                rows = bsz * q_len
+                if (
+                    act_id >= 0
+                    and isinstance(down_inner, LinearEXL3)
+                    and down_lin.out_features > 0
+                    and not down_lin.lora_a_tensors
+                    and not (down_lin.qmap and "capture" in params)
+                    and g.shape[-1] == down_lin.in_features
+                    and g.dtype in (torch.half, torch.float)
+                    and g.dtype == u.dtype
+                    and down_inner.can_int8_prefill(rows, params)
+                ):
+                    gc = g.view(rows, down_inner.in_features)
+                    uc = u.view(rows, down_inner.in_features)
+                    if not gc.is_contiguous(): gc = gc.contiguous()
+                    if not uc.is_contiguous(): uc = uc.contiguous()
+                    xq = g_tensor_cache.get_scratch(gc.device, rows * down_inner.in_features, torch.int8, "int8_xq", rows).view(rows, down_inner.in_features)
+                    row_scales = g_tensor_cache.get_scratch(gc.device, rows, torch.float32, "int8_rs", rows)
+                    ext.act_mul_had_r_128_quant_int8(
+                        gc, uc, xq, row_scales, down_inner.suh, act_id, self.act_limit, 1.0 / self.interm_div
+                    )
+                    out_shape = g.shape[:-1] + (down_inner.out_features,)
+                    del g, u, gc, uc
+                    d_ = down_inner.reconstruct_igemm_quantized(xq, row_scales, out_shape, down_lin.out_dtype)
+                    if down_lin.trim_padded_out and down_lin.out_features != down_lin.out_features_unpadded:
+                        d_ = d_[..., :down_lin.out_features_unpadded].contiguous()
+                    if down_lin.pre_scale != 1.0:
+                        d_ *= down_lin.pre_scale
+                    if down_lin.softcap != 0.0:
+                        ext.softcap(d_, d_, down_lin.softcap)
+                    if down_lin.post_scale != 1.0:
+                        d_ *= down_lin.post_scale
+                else:
+                    a = torch.empty_like(u, dtype = torch.half) if self.interm_dtype != torch.half else u
+                    if self.interm_div != 1.0:
+                        u *= 1.0 / self.interm_div   # act(g) * u is linear in u
+                    self.activation_fn_call(g, u, a, self.act_limit)
+                    d_ = down_lin.forward(a, params)
+
+                if d is None: d = d_
+                else: d += d_
+                del d_
+
+            else:
+                xv = x.view(1, bsz * q_len, dim)     # local view: x itself feeds every slice
+                guh = torch.empty((2, bsz * q_len, dim), dtype = self.interm_dtype, device = x.device)
+                gu = torch.empty((2, bsz * q_len, self.multi_gu[s].out_features), dtype = self.interm_dtype, device = x.device)
+                ext.exl3_mgemm(
+                    xv,
+                    self.multi_gu[s].ptrs_trellis,
+                    gu,
+                    self.multi_gu[s].ptrs_suh,
+                    guh,
+                    self.multi_gu[s].ptrs_svh,
+                    None,
+                    None,
+                    self.multi_gu[s].K,
+                    -1,
+                    self.multi_gu[s].mcg,
+                    self.multi_gu[s].mul1,
+                    -1,
+                    -1,
+                    0,
+                    1, None, None)
+                g = gu[0].view(bsz, q_len, self.multi_gu[s].out_features)
+                u = gu[1].view(bsz, q_len, self.multi_gu[s].out_features)
+                if gu_lora:
+                    xf = x.view(bsz * q_len, dim)
+                    self.gates[s].apply_lora(xf, g.view(bsz * q_len, -1))
+                    self.ups[s].apply_lora(xf, u.view(bsz * q_len, -1))
+
+                a = torch.empty_like(u, dtype = torch.half) if self.interm_dtype != torch.half else u
+                if self.interm_div != 1.0:
+                    u *= 1.0 / self.interm_div   # act(g) * u is linear in u
+                self.activation_fn_call(g, u, a, self.act_limit)
+                d_ = self.downs[s].forward(a, params)
+
+                if d is None: d = d_
+                else: d += d_
+                del d_
+
+        if self.interm_div != 1.0:
+            d *= self.interm_div
+
+        return d
 
 
     def make_tp_allocation(self, options: dict) -> list[TPAllocation]:

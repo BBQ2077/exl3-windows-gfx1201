@@ -76,6 +76,9 @@ sources = [
 
 if hip:
     cuda_flags.use_rocm_sdk_devel(cpp_extension)
+    # Header dependencies for the HIP rule (torch writes none), as the JIT build does: an edited header
+    # rebuilds the units that include it, and nothing else
+    cuda_flags.patch_hip_ninja_file_writer(cpp_extension)
     if windows:
         # HIP headers name std::int32_t etc. without including <cstdint> themselves
         extra_cflags += ["/FIcstdint"]
@@ -87,9 +90,14 @@ if hip:
         extra_cflags += cuda_flags.hip_include_flags(sources_dir)
     extra_cuda_cflags += cuda_flags.hip_include_flags(sources_dir)
 
-# The ROCm extension calls hipBLAS directly (hgemm.cu, graph.cu)
-libraries = ["hipblas"] if hip else ["cublas"] if windows else []
+# The ROCm extension calls hipBLAS directly (hgemm.cu, graph.cu). On Windows the linker needs the import library
+# of every DLL the extension calls into: cuBLAS and cuBLASLt (igemm_had.cu)
+libraries = ["hipblas"] if hip else ["cublas", "cublasLt"] if windows else []
 
+# Windows, opt-in: CPU MoE kernel units through clang-cl (EXL3_MOE_CLANG_CL, see cuda_flags.clang_cl_for_cpu_units)
+if precompile and torch and windows and (clang_cl := cuda_flags.clang_cl_for_cpu_units()):
+    cuda_flags.patch_clang_cl_ninja_file_writer(cpp_extension, clang_cl)
+    print(f" -- CPU MoE kernel units compiled with clang-cl: {clang_cl}")
 # Windows ROCm: half/float conversions in host code call compiler-rt (__truncsfhf2 etc.), which MSVC's
 # linker does not pull in by itself; link the builtins archive that ships with the SDK's clang
 extra_link_args = []

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ATen/Tensor.h>
+#include <memory>
 #include <vector>
 #include <pybind11/pybind11.h>
 namespace py = pybind11;
@@ -8,12 +9,9 @@ namespace py = pybind11;
 #include "linear.h"
 #include "../graph.cuh"
 
-#define MAX_BSZN 8   // must match MAX_BSZN in blocksparse_mlp.h / BlockSparseMLP.py
-
-// Rows (bsz * q_len) the graphed dense BC_GatedMLP takes, separate from the MoE kernels' MAX_BSZN:
-// a batched speculative verify is bsz x (draft + 1) rows, e.g. 4 x 8. Must match MLP_MAX_ROWS in
-// modules/mlp.py, which sizes the static scratch
-#define MLP_MAX_ROWS 32
+// Rows the statics of the one-call decode paths are sized for, on every backend. Must match MAX_BSZN in
+// modules/mlp.py. MoE paths gate on DECODE_MAX_BSZ (util/backend.py); dense GatedMLP gates on EXL3_BC_MLP_MAX_ROWS.
+#define MAX_BSZN 32
 
 // Gate and up projections run as one fused MGEMM when the pointer tables are given, otherwise
 // as two separate GEMV/GEMM calls -- for num_tokens > 1 these go directly through exl3_gemm_gr
@@ -42,22 +40,28 @@ struct BC_GatedMLP
     std::shared_ptr<BC_LinearEXL3> down;
     float act_limit;
 
-    // graph_bszN[fp32 output][num_tokens - 1] covers num_tokens 1..MLP_MAX_ROWS (num_tokens==1 behaves
-    // exactly as the original dedicated bsz-1 path). The output dtype is part of the key: the down
-    // projection's epilogue (fp16 or fp32 stores) is baked into the captured kernel, and replaying a
-    // graph captured for the other dtype with only the output pointer patched would write the wrong
-    // element size into d
-    Graph graph_bszN[2][MLP_MAX_ROWS];
+    // graph_bszN[dtypeidx][num_tokens - 1] covers fp16 (0) / fp32 (1) output for num_tokens 1..MAX_BSZN;
+    // graph_bszN_lora holds the adapted graphs lazily so toggling use_lora never invalidates either
+    Graph graph_bszN[2][MAX_BSZN];
+    std::unique_ptr<Graph> graph_bszN_lora[2][MAX_BSZN];
+
+    bool any_lora() const
+    {
+        return (gate && gate->has_lora()) || (up && up->has_lora()) || (down && down->has_lora());
+    }
 
     // guh/gu hold TWO slots (gate, up) side by side; the fused mgemm kernel addresses slot j at
     // raw offset j*size_m*size_k from the base pointer, which only lines up with a slice of the
-    // (2, MLP_MAX_ROWS, width) static buffer when num_tokens == MLP_MAX_ROWS (slicing dim 1 leaves
-    // dim 0's stride at MLP_MAX_ROWS*width, not num_tokens*width, corrupting the slot-1 address for
-    // any other num_tokens). Each entry is instead an exactly (2, num_tokens, width)-shaped view of
-    // the static's first 2*num_tokens*width elements: contiguous, slot 1 where the kernel expects
-    // it, and no per-layer allocation (the statics are shared between layers, like a/down_xh)
-    std::vector<at::Tensor> guh_cache;
-    std::vector<at::Tensor> gu_cache;
+    // (2, MAX_BSZN, width) static buffer when num_tokens == MAX_BSZN (slicing dim 1 leaves dim
+    // 0's stride at MAX_BSZN*width, not num_tokens*width, corrupting the slot-1 address for any
+    // other num_tokens). Reshaping the static's leading 2*num_tokens*width elements instead gives
+    // the exact (2, num_tokens, width) layout without a per-layer allocation (the statics are
+    // shared by every layer on the device, these buffers are only live within one replay)
+    static at::Tensor slot_pair_view(const at::Tensor& t, int num_tokens)
+    {
+        int64_t width = t.size(2);
+        return t.view({-1}).narrow(0, 0, 2 * num_tokens * width).view({2, num_tokens, width});
+    }
 
     BC_GatedMLP
     (
@@ -98,13 +102,8 @@ struct BC_GatedMLP
         act_limit           (_act_limit)
     {
         TORCH_CHECK(gu_ptrs_trellis.has_value() || (gate && up), "BC_GatedMLP: need fused mgemm tensors or gate/up handles");
-        TORCH_CHECK(guh.dim() == 3 && gu.dim() == 3 && guh.size(0) == 2 && gu.size(0) == 2 &&
-                    guh.size(1) >= MLP_MAX_ROWS && gu.size(1) >= MLP_MAX_ROWS &&
-                    a.size(1) >= MLP_MAX_ROWS && down_xh.size(1) >= MLP_MAX_ROWS &&
-                    guh.is_contiguous() && gu.is_contiguous(),
-                    "BC_GatedMLP: scratch must be contiguous (2, MLP_MAX_ROWS, width) / (1, MLP_MAX_ROWS, width)");
-        guh_cache.resize(MLP_MAX_ROWS);
-        gu_cache.resize(MLP_MAX_ROWS);
+        TORCH_CHECK(guh.is_contiguous() && gu.is_contiguous() && guh.size(1) == MAX_BSZN && gu.size(1) == MAX_BSZN,
+                    "BC_GatedMLP: guh/gu must be contiguous (2, MAX_BSZN, width) statics");
     }
 
     void run_bszN_gr
@@ -112,13 +111,15 @@ struct BC_GatedMLP
         const at::Tensor& x,
         at::Tensor& d,
         int num_tokens,
+        bool active_lora,
         Graph* graph
     );
 
     void run_bszN
     (
         const at::Tensor& x,
-        at::Tensor& d
+        at::Tensor& d,
+        bool use_lora = true
     );
 };
 
@@ -136,6 +137,7 @@ struct BC_MLP
     bool act_silu;
     bool act_gelu;
     bool act_relu2;
+    bool act_clamped_relu2;
     std::shared_ptr<BC_LinearEXL3> up;
     std::shared_ptr<BC_LinearEXL3> down;
     float act_limit;
@@ -143,6 +145,12 @@ struct BC_MLP
     int out_size;                   // exact width of d
 
     Graph graph_bsz1;
+    std::unique_ptr<Graph> graph_bsz1_lora;
+
+    bool any_lora() const
+    {
+        return (up && up->has_lora()) || (down && down->has_lora());
+    }
 
     BC_MLP
     (
@@ -157,7 +165,8 @@ struct BC_MLP
         std::shared_ptr<BC_LinearEXL3> _down,
         float _act_limit,
         int _hidden_size,
-        int _out_size
+        int _out_size,
+        bool _act_clamped_relu2 = false
     ) :
         xp          (std::move(_xp)),
         u           (std::move(_u)),
@@ -166,6 +175,7 @@ struct BC_MLP
         act_silu    (_act_silu),
         act_gelu    (_act_gelu),
         act_relu2   (_act_relu2),
+        act_clamped_relu2 (_act_clamped_relu2),
         up          (_up),
         down        (_down),
         act_limit   (_act_limit),
@@ -177,12 +187,14 @@ struct BC_MLP
     (
         const at::Tensor& x,
         at::Tensor& d,
+        bool active_lora,
         Graph* graph
     );
 
     void run_bsz1
     (
         const at::Tensor& x,
-        at::Tensor& d
+        at::Tensor& d,
+        bool use_lora = true
     );
 };

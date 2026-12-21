@@ -13,7 +13,9 @@ namespace cg = cooperative_groups;
 #include <set>
 #if defined(USE_ROCM)
     #include "../rocm/quant/exl3_moe_pipe_instances_rdna.cuh"
-    #include "../rocm/quant/exl3_moe_inner_rdna.cuh"   // moe_pipe::smem_launch_bytes
+    #include "../rocm/quant/exl3_moe_inner_rdna.cuh"      // moe_pipe::smem_launch_bytes
+    #include "../rocm/quant/exl3_moe_inner_i8_rdna.cuh"   // moe_pipe_i8::smem_launch_bytes
+    #include <cstring>
     #include <map>
 #endif
 
@@ -70,6 +72,79 @@ fp_exl3_moe_kernel exl3_moe_kernel_instances_pipe_half[] =
     exl3_moe_kernel_h2_n128_cb2_pipe(), exl3_moe_kernel_h2_n256_cb2_pipe(),
     exl3_moe_kernel_h3_n128_cb2_pipe(), exl3_moe_kernel_h3_n256_cb2_pipe()
 };
+
+// INT8 WMMA pipelined mainloop instances (rocm/quant/exl3_moe_inner_i8_rdna.cuh), mul1 only, [K - 1][N_off]
+fp_exl3_moe_kernel exl3_moe_kernel_instances_pipe_i8[] =
+{
+    exl3_moe_kernel_k1_n128_cb2_pipe_i8(), exl3_moe_kernel_k1_n256_cb2_pipe_i8(),
+    exl3_moe_kernel_k2_n128_cb2_pipe_i8(), exl3_moe_kernel_k2_n256_cb2_pipe_i8(),
+    exl3_moe_kernel_k3_n128_cb2_pipe_i8(), exl3_moe_kernel_k3_n256_cb2_pipe_i8(),
+    exl3_moe_kernel_k4_n128_cb2_pipe_i8(), exl3_moe_kernel_k4_n256_cb2_pipe_i8(),
+    exl3_moe_kernel_k5_n128_cb2_pipe_i8(), exl3_moe_kernel_k5_n256_cb2_pipe_i8()
+};
+
+fp_exl3_moe_kernel exl3_moe_kernel_instances_pipe_half_i8[] =
+{
+    exl3_moe_kernel_h1_n128_cb2_pipe_i8(), exl3_moe_kernel_h1_n256_cb2_pipe_i8(),
+    exl3_moe_kernel_h2_n128_cb2_pipe_i8(), exl3_moe_kernel_h2_n256_cb2_pipe_i8(),
+    exl3_moe_kernel_h3_n128_cb2_pipe_i8(), exl3_moe_kernel_h3_n256_cb2_pipe_i8()
+};
+
+static bool rocm_is_gfx12(int device)
+{
+    static int cache[MAX_DEVICES];
+    static bool known[MAX_DEVICES];
+    if (device < 0 || device >= MAX_DEVICES) return false;
+    if (known[device]) return cache[device] != 0;
+    const auto* prop = at::cuda::getDeviceProperties(device);
+    bool ok = (strncmp(prop->gcnArchName, "gfx12", 5) == 0);
+    cache[device] = ok ? 1 : 0;
+    known[device] = true;
+    return ok;
+}
+
+static bool rocm_has_wmma_i8(int device)
+{
+    static int cache[MAX_DEVICES];
+    static bool known[MAX_DEVICES];
+    if (device < 0 || device >= MAX_DEVICES) return false;
+    if (known[device]) return cache[device] != 0;
+    const auto* prop = at::cuda::getDeviceProperties(device);
+    bool ok = (strncmp(prop->gcnArchName, "gfx11", 5) == 0) ||
+              (strncmp(prop->gcnArchName, "gfx12", 5) == 0);
+    cache[device] = ok ? 1 : 0;
+    known[device] = true;
+    return ok;
+}
+
+// EXL3_ROCM_MOE_INT8:
+//   unset: default ON on gfx12* (RDNA4, where INT8 WMMA runs at 2x FP16 rate: 2048 vs 1024 ops/clk/CU),
+//          OFF on gfx11* (RDNA3, where INT8 WMMA runs at 1x FP16 rate: 512 ops/clk/CU).
+//   1:     force ON on any gfx11*/gfx12* target
+//   0:     force OFF (FP16 pipelined mainloop for all rows)
+static bool moe_pipe_i8_enabled(int device)
+{
+    const char* e = getenv("EXL3_ROCM_MOE_INT8");
+    if (e && *e) return e[0] != '0';
+    return rocm_is_gfx12(device);
+}
+
+static int moe_pipe_i8_min_rows()
+{
+    const char* e = getenv("EXL3_ROCM_MOE_INT8_MIN_ROWS");
+    if (e && *e)
+    {
+        int v = atoi(e);
+        return v > 0 ? v : 1;
+    }
+    return 49;
+}
+
+static int moe_pipe_i8_smem(int n_tile)
+{
+    return n_tile == 256 ? moe_pipe_i8::smem_launch_bytes<MOE_TILESIZE_K, 256>()
+                         : moe_pipe_i8::smem_launch_bytes<MOE_TILESIZE_K, 128>();
+}
 
 // EXL3_ROCM_MOE_PIPE: 1 (default) = pipelined mainloop, 0 = the shared exl3_gemm inner. Read on every
 // call (getenv is cheap next to the kernel), so one process can switch mainloops between calls
@@ -128,6 +203,19 @@ static int moe_blocks_per_sm(fp_exl3_moe_kernel kernel, int device, int smem)
     {
         (void) cudaGetLastError();
         nb = 1;
+    }
+    if (nb == 1 && block_dim == 512 && rocm_is_gfx12(device))
+    {
+        // ROCm CLR occupancy bug on gfx12 (vGPRAllocGranule = 24, 1536 VGPRs/SIMD):
+        // kernels with 177..184 VGPRs wrongly report 7 waves/SIMD (nb = 1), whereas
+        // both 169..176 and 185..192 report 8 waves/SIMD (nb = 2). Hardware allocates
+        // 192 VGPRs/wave for the entire 169..192 range (8 * 192 = 1536), so two
+        // 512-thread blocks are co-resident per WGP whenever LDS fits in 32 KB/block.
+        cudaFuncAttributes attrs;
+        if (cudaFuncGetAttributes(&attrs, (const void*) kernel) == cudaSuccess
+            && attrs.numRegs >= 177 && attrs.numRegs <= 184
+            && attrs.sharedSizeBytes + (size_t) smem <= 32768u)
+            nb = 2;
     }
     return MAX(1, MIN(nb, 2));
 }
@@ -255,6 +343,11 @@ inputs:
         number of experts with 0 < token count <= max_tokens_per_expert, i.e. the number of experts this kernel
         will process. Used to size the launch: fewer, wider expert groups when few experts are active. Pass -1 if
         unknown (defaults to MOE_SMS_PER_EXPERT-wide groups at max concurrency)
+
+    order:
+        optional (num_active,) int32: the experts of this launch in the order the groups should draw them.
+        An expert costs about the same per row tile whatever the tile holds, so with experts of mixed size
+        the caller lists the largest first; without it they are drawn in index order
 */
 
 void exl3_moe
@@ -294,16 +387,31 @@ void exl3_moe
     const bool down_mul1,
 
     const float act_limit,
+    const float act_limit2,
     const int num_active,
     const c10::optional<at::Tensor>& output_scratch,
     const c10::optional<at::Tensor>& fused_base,
     const int count_lo,
     const int count_hi,
-    const int m_tile
+    const int m_tile,
+    const c10::optional<at::Tensor>& order
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(hidden_state.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    void* _order = nullptr;
+    int num_order = 0;
+    if (order.has_value())
+    {
+        const at::Tensor& o = order.value();
+        TORCH_CHECK_DTYPE(o, kInt);
+        TORCH_CHECK(o.dim() == 1 && o.is_contiguous() && o.device() == hidden_state.device(),
+                    "exl3_moe: order must be a contiguous 1-D int32 tensor on the layer's device");
+        TORCH_CHECK(num_active == (int) o.size(0), "exl3_moe: order must name the num_active experts of this launch");
+        _order = o.data_ptr();
+        num_order = (int) o.size(0);
+    }
 
     void* _output_scratch = nullptr;
     void* _fused_base = nullptr;
@@ -376,12 +484,16 @@ void exl3_moe
         half_k = (K2_gate % 2) != 0;
     }
 #if defined(USE_ROCM)
-    // The pipelined mainloop (rocm/quant/exl3_moe_inner_rdna.cuh) has integer-K instances and instances for
-    // uniform half-integer rates (mul1; EXL3_ROCM_HALF_MOE_PIPE). Any other half-integer mix takes the shared
-    // exl3_gemm inner (the EXL3_ROCM_MOE_PIPE=0 kernel), whose K = 0 runtime switch has the half_k cases
+    // The pipelined mainloop (rocm/quant/exl3_moe_inner_rdna.cuh) has compile-time integer-K and uniform
+    // half-integer-K instances, plus the K = 0 runtime-switch instance covering both mixed integer and
+    // mixed half-integer mul1 layers (1.5 / 2.5 / 3.5 bpw) with wide row tiles for common rates.
+    const auto valid_k2 = [] (int k2) { return (k2 % 2 == 0) || (k2 == 3 || k2 == 5 || k2 == 7); };
     const bool any_half = (K2_gate | K2_up | K2_down) & 1;
     const bool pipe_half = half_k && gate_mul1 && K >= 1 && K <= 3 && moe_pipe_enabled() && moe_half_pipe_enabled();
-    const bool pipe = (moe_pipe_enabled() && !any_half) || pipe_half;
+    const bool pipe_mixed_half = !half_k && any_half && gate_mul1 &&
+        valid_k2(K2_gate) && valid_k2(K2_up) && valid_k2(K2_down) &&
+        moe_pipe_enabled() && moe_half_pipe_enabled();
+    const bool pipe = (moe_pipe_enabled() && !any_half) || pipe_half || pipe_mixed_half;
 #endif
 
     TORCH_CHECK_DIM(gate_ptrs_trellis, 1);
@@ -459,52 +571,6 @@ void exl3_moe
     // co-resident slots. With a known number of active experts, launch only as many groups as there are
     // experts and widen them to use the freed SMs, up to MOE_MAX_SMS_PER_EXPERT
     int block_dim = EXL3_GEMM_BASE_THREADS * MOE_TILESIZE_K / 16;
-#if defined(USE_ROCM)
-    // Slots: WGPs x blocks per WGP (pipelined kernel: 2 when the runtime confirms it, cached per instance).
-    // The buffers were sized by exl3_moe_max_concurrency; a mainloop switch after allocation only lowers the
-    // group count, never oversubscribes
-    static std::map<void*, int> bps_cache[MAX_DEVICES];
-    int bps = 1;
-    if (pipe)
-    {
-        auto it = bps_cache[device].find((void*) kernel);
-        if (it == bps_cache[device].end())
-        {
-            bps = moe_blocks_per_sm(kernel, device, moe_pipe_smem(N_off ? 256 : 128));
-            bps_cache[device][(void*) kernel] = bps;
-        }
-        else bps = it->second;
-    }
-    const int slots = num_sms * bps;
-    int num_groups = MIN((int) concurrency, MOE_MAX_GROUPS);
-    num_groups = MIN(num_groups, slots / moe_group_width());
-    TORCH_CHECK(num_groups >= 1, "exl3_moe: no co-resident expert group fits the device");
-    int group_size = moe_group_width();
-    if (num_active > 0)
-    {
-        num_groups = MIN(num_groups, num_active);
-        group_size = MIN(slots / num_groups, MOE_MAX_SMS_PER_EXPERT);
-    }
-    const int launch_smem = pipe ? moe_pipe_smem(N_off ? 256 : 128) : smem_max;
-#else
-    TORCH_CHECK(concurrency * MOE_SMS_PER_EXPERT <= num_sms, "Concurrency too high for device num_sms");
-    int num_groups = MIN((int) concurrency, MOE_MAX_GROUPS);
-    int group_size = MOE_SMS_PER_EXPERT;
-    if (num_active > 0)
-    {
-        num_groups = MIN(num_groups, num_active);
-        group_size = MIN(num_sms / num_groups, MOE_MAX_SMS_PER_EXPERT);
-    }
-    const int launch_smem = smem_max;
-#endif
-    dim3 grid_dim(group_size, 1, num_groups);
-
-    if (moe_kernel_attr_set[device].find((void*) kernel) == moe_kernel_attr_set[device].end())
-    {
-        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_max);
-        moe_kernel_attr_set[device].insert((void*) kernel);
-        cuda_check(cudaPeekAtLastError());
-    }
 
     void* _hidden_state = hidden_state.data_ptr();
     void* _temp_state_g = temp_state_g.data_ptr();
@@ -526,6 +592,134 @@ void exl3_moe
     void* _expert_count = expert_count.data_ptr();
     void* _token_sorted = token_sorted.data_ptr();
     void* _weight_sorted = weight_sorted.data_ptr();
+
+#if defined(USE_ROCM)
+    // Slots: WGPs x blocks per WGP (pipelined kernel: 2 when the runtime confirms it, cached per instance).
+    // The buffers were sized by exl3_moe_max_concurrency; a mainloop switch after allocation only lowers the
+    // group count, never oversubscribes
+    static std::map<void*, int> bps_cache[MAX_DEVICES];
+
+    auto launch_rocm = [&] (fp_exl3_moe_kernel k_fn, bool is_piped, int k_smem, int c_lo, int c_hi, int n_act)
+    {
+        int bps = 1;
+        if (is_piped)
+        {
+            auto it = bps_cache[device].find((void*) k_fn);
+            if (it == bps_cache[device].end())
+            {
+                bps = moe_blocks_per_sm(k_fn, device, k_smem);
+                bps_cache[device][(void*) k_fn] = bps;
+            }
+            else bps = it->second;
+        }
+        const int slots = num_sms * bps;
+        int l_num_groups = MIN((int) concurrency, MOE_MAX_GROUPS);
+        l_num_groups = MIN(l_num_groups, slots / moe_group_width());
+        TORCH_CHECK(l_num_groups >= 1, "exl3_moe: no co-resident expert group fits the device");
+        int l_group_size = moe_group_width();
+        if (n_act > 0)
+        {
+            l_num_groups = MIN(l_num_groups, n_act);
+            l_group_size = MIN(slots / l_num_groups, MOE_MAX_SMS_PER_EXPERT);
+        }
+        dim3 grid_dim(l_group_size, 1, l_num_groups);
+
+        if (moe_kernel_attr_set[device].find((void*) k_fn) == moe_kernel_attr_set[device].end())
+        {
+            cudaFuncSetAttribute(k_fn, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_max);
+            moe_kernel_attr_set[device].insert((void*) k_fn);
+            cuda_check(cudaPeekAtLastError());
+        }
+
+        void* kernelArgs[] =
+        {
+            &_hidden_state,
+            &_temp_state_g,
+            &_temp_state_u,
+            &_temp_intermediate_g,
+            &_temp_intermediate_u,
+            &_output_state,
+            &_gate_ptrs_trellis,
+            &_gate_ptrs_suh,
+            &_gate_ptrs_svh,
+            &_up_ptrs_trellis,
+            &_up_ptrs_suh,
+            &_up_ptrs_svh,
+            &_down_ptrs_trellis,
+            &_down_ptrs_suh,
+            &_down_ptrs_svh,
+            &_expert_count,
+            &_token_sorted,
+            &_weight_sorted,
+            (void*) &hidden_dim,
+            (void*) &intermediate_dim,
+            (void*) &num_experts,
+            (void*) &num_experts_per_tok,
+            (void*) &max_tokens_per_expert,
+            (void*) &l_num_groups,
+            (void*) &act_limit,
+            (void*) &act_limit2,
+            (void*) &act_function,
+            (void*) &K2_gate,
+            (void*) &K2_up,
+            (void*) &K2_down,
+            (void*) &locks,
+            &_output_scratch,
+            &_fused_base,
+            (void*) &c_lo,
+            (void*) &c_hi,
+            &_order,
+            (void*) &num_order
+        };
+
+        cudaLaunchKernel((void*) k_fn, grid_dim, block_dim, kernelArgs, k_smem, stream);
+        cuda_check(cudaPeekAtLastError());
+    };
+
+    const bool pipe_i8_avail =
+        pipe && gate_mul1 && K >= 1 && K <= (pipe_half ? 3 : 5) &&
+        rocm_has_wmma_i8(device) && moe_pipe_i8_enabled(device);
+    const int i8_min = moe_pipe_i8_min_rows();
+    const int fp16_smem = pipe ? moe_pipe_smem(N_off ? 256 : 128) : smem_max;
+
+    if (pipe_i8_avail && count_hi >= i8_min && bsz >= (size_t) i8_min && (count_lo >= i8_min || !_order))
+    {
+        fp_exl3_moe_kernel kernel_i8 = pipe_half
+            ? exl3_moe_kernel_instances_pipe_half_i8[2 * (K - 1) + N_off]
+            : exl3_moe_kernel_instances_pipe_i8[2 * (K - 1) + N_off];
+        const int smem_i8 = moe_pipe_i8_smem(N_off ? 256 : 128);
+        if (count_lo >= i8_min)
+        {
+            launch_rocm(kernel_i8, true, smem_i8, count_lo, count_hi, num_active);
+        }
+        else
+        {
+            launch_rocm(kernel_i8, true, smem_i8, i8_min, count_hi, -1);
+            launch_rocm(kernel, true, fp16_smem, count_lo, i8_min - 1, -1);
+        }
+    }
+    else
+    {
+        launch_rocm(kernel, pipe, fp16_smem, count_lo, count_hi, num_active);
+    }
+#else
+    TORCH_CHECK(concurrency * MOE_SMS_PER_EXPERT <= num_sms, "Concurrency too high for device num_sms");
+    int num_groups = MIN((int) concurrency, MOE_MAX_GROUPS);
+    int group_size = MOE_SMS_PER_EXPERT;
+    if (num_active > 0)
+    {
+        num_groups = MIN(num_groups, num_active);
+        group_size = MIN(num_sms / num_groups, MOE_MAX_SMS_PER_EXPERT);
+    }
+    const int launch_smem = smem_max;
+    dim3 grid_dim(group_size, 1, num_groups);
+
+    if (moe_kernel_attr_set[device].find((void*) kernel) == moe_kernel_attr_set[device].end())
+    {
+        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_max);
+        moe_kernel_attr_set[device].insert((void*) kernel);
+        cuda_check(cudaPeekAtLastError());
+    }
 
     void* kernelArgs[] =
     {
@@ -554,6 +748,7 @@ void exl3_moe
         (void*) &max_tokens_per_expert,
         (void*) &num_groups,
         (void*) &act_limit,
+        (void*) &act_limit2,
         (void*) &act_function,
         (void*) &K2_gate,
         (void*) &K2_up,
@@ -562,7 +757,9 @@ void exl3_moe
         &_output_scratch,
         &_fused_base,
         (void*) &count_lo,
-        (void*) &count_hi
+        (void*) &count_hi,
+        &_order,
+        (void*) &num_order
     };
 
     cudaLaunchKernel
@@ -576,6 +773,7 @@ void exl3_moe
     );
 
     cuda_check(cudaPeekAtLastError());
+#endif
 }
 
 
@@ -590,6 +788,7 @@ void exl3_moe
 // slots (handled elsewhere), 1 = slots hold weighted outputs (fused kernel), 2 = slots hold
 // unweighted outputs (batched reconstruct tier), multiplied by the routing weight here. The slot
 // of assignment a = token * topk + k is slot_base[e] + (inv_order[a] - expert_start[e]).
+template <bool VEC>
 __global__ void exl3_moe_gather_kernel
 (
     float* __restrict__ output_state,
@@ -641,12 +840,37 @@ __global__ void exl3_moe_gather_kernel
     __syncthreads();
     const int n = nslots;
     if (n == 0) return;
-    for (int col = threadIdx.x; col < hidden_dim; col += blockDim.x)
+    if constexpr (VEC)
     {
-        float sum = 0.0f;
-        for (int k = 0; k < n; ++k)
-            sum += output_scratch[slots[k] * hidden_dim + col] * wts[k];
-        output_state[(int64_t) token * hidden_dim + col] += sum;
+        const int dim4 = hidden_dim / 4;
+        const float4* scratch4 = (const float4*) output_scratch;
+        float4* out4 = (float4*) (output_state + (int64_t) token * hidden_dim);
+        for (int v = threadIdx.x; v < dim4; v += blockDim.x)
+        {
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+            for (int k = 0; k < n; ++k)
+            {
+                float4 x = scratch4[slots[k] * dim4 + v];
+                float w = wts[k];
+                s0 += x.x * w;
+                s1 += x.y * w;
+                s2 += x.z * w;
+                s3 += x.w * w;
+            }
+            float4 cur = out4[v];
+            cur.x += s0; cur.y += s1; cur.z += s2; cur.w += s3;
+            out4[v] = cur;
+        }
+    }
+    else
+    {
+        for (int col = threadIdx.x; col < hidden_dim; col += blockDim.x)
+        {
+            float sum = 0.0f;
+            for (int k = 0; k < n; ++k)
+                sum += output_scratch[slots[k] * hidden_dim + col] * wts[k];
+            output_state[(int64_t) token * hidden_dim + col] += sum;
+        }
     }
 }
 
@@ -687,18 +911,166 @@ void exl3_moe_gather
     int num_experts = slot_kind.size(0);
     TORCH_CHECK(slot_base.size(0) >= num_experts && expert_start.size(0) >= num_experts, "exl3_moe_gather: table sizes");
     TORCH_CHECK(topk <= MOE_GATHER_MAX_TOPK, "exl3_moe_gather: top-k too large");
-    int threads = MAX(MIN(hidden_dim, 1024), 32);
-    exl3_moe_gather_kernel<<<tokens, threads, 0, stream>>>
-    (
-        (float*) output_state.data_ptr(),
-        (const float*) output_scratch.data_ptr(),
-        (const int64_t*) flat_expert.data_ptr(),
-        (const int64_t*) inv_order.data_ptr(),
-        (const int64_t*) expert_start.data_ptr(),
-        (const int64_t*) slot_base.data_ptr(),
-        (const int64_t*) slot_kind.data_ptr(),
-        (const half*) weight_sorted.data_ptr(),
+    const bool vec = (hidden_dim % 4 == 0)
+        && ((uintptr_t) output_state.data_ptr() % 16 == 0)
+        && ((uintptr_t) output_scratch.data_ptr() % 16 == 0);
+    #define GATHER_ARGS \
+        (float*) output_state.data_ptr(), (const float*) output_scratch.data_ptr(), \
+        (const int64_t*) flat_expert.data_ptr(), (const int64_t*) inv_order.data_ptr(), \
+        (const int64_t*) expert_start.data_ptr(), (const int64_t*) slot_base.data_ptr(), \
+        (const int64_t*) slot_kind.data_ptr(), (const half*) weight_sorted.data_ptr(), \
         hidden_dim, topk, num_experts
-    );
+    if (vec)
+    {
+        int threads = MAX(MIN(hidden_dim / 4, 512), MAX(32, topk));
+        exl3_moe_gather_kernel<true><<<tokens, threads, 0, stream>>>(GATHER_ARGS);
+    }
+    else
+    {
+        int threads = MAX(MIN(hidden_dim, 1024), MAX(32, topk));
+        exl3_moe_gather_kernel<false><<<tokens, threads, 0, stream>>>(GATHER_ARGS);
+    }
+    #undef GATHER_ARGS
+    cuda_check(cudaPeekAtLastError());
+}
+
+
+// Input rows of a group of the batched tier: whole segments of the sorted assignment list, back to back
+// (cmax == 0) or padded to cmax rows per segment with zeros past each segment's count (cmax > 0).
+#define MOE_ROWS_THREADS 128
+
+template <bool VEC>
+__global__ __launch_bounds__(MOE_ROWS_THREADS)
+void exl3_moe_rows_kernel
+(
+    const half* __restrict__ x,
+    const int64_t* __restrict__ token_sorted,
+    const int64_t* __restrict__ seg_start,
+    const int64_t* __restrict__ seg_count,
+    half* __restrict__ out,
+    const int segs,
+    const int dim
+)
+{
+    __shared__ int64_t src_row;
+    if (threadIdx.x == 0)
+    {
+        int64_t r = blockIdx.x;
+        int b = 0;
+        for (; b < segs - 1 && r >= seg_count[b]; ++b) r -= seg_count[b];
+        src_row = token_sorted[seg_start[b] + r];
+    }
+    __syncthreads();
+    const half* s = x + src_row * dim;
+    half* o = out + (int64_t) blockIdx.x * dim;
+    if constexpr (VEC)
+    {
+        const uint4* s4 = (const uint4*) s;
+        uint4* o4 = (uint4*) o;
+        for (int v = threadIdx.x; v < dim / 8; v += MOE_ROWS_THREADS) o4[v] = s4[v];
+    }
+    else
+        for (int d = threadIdx.x; d < dim; d += MOE_ROWS_THREADS) o[d] = s[d];
+}
+
+template <bool VEC>
+__global__ __launch_bounds__(MOE_ROWS_THREADS)
+void exl3_moe_rows_padded_kernel
+(
+    const half* __restrict__ x,
+    const int64_t* __restrict__ token_sorted,
+    const int64_t* __restrict__ seg_start,
+    const int64_t* __restrict__ seg_count,
+    half* __restrict__ out,
+    const int cmax,
+    const int dim
+)
+{
+    const int b = blockIdx.x / cmax;
+    const int r = blockIdx.x - b * cmax;
+    half* o = out + (int64_t) blockIdx.x * dim;
+    if (r < seg_count[b])
+    {
+        const int64_t src_row = token_sorted[seg_start[b] + r];
+        const half* s = x + src_row * dim;
+        if constexpr (VEC)
+        {
+            const uint4* s4 = (const uint4*) s;
+            uint4* o4 = (uint4*) o;
+            for (int v = threadIdx.x; v < dim / 8; v += MOE_ROWS_THREADS) o4[v] = s4[v];
+        }
+        else
+            for (int d = threadIdx.x; d < dim; d += MOE_ROWS_THREADS) o[d] = s[d];
+    }
+    else
+    {
+        if constexpr (VEC)
+        {
+            uint4* o4 = (uint4*) o;
+            const uint4 z = make_uint4(0, 0, 0, 0);
+            for (int v = threadIdx.x; v < dim / 8; v += MOE_ROWS_THREADS) o4[v] = z;
+        }
+        else
+            for (int d = threadIdx.x; d < dim; d += MOE_ROWS_THREADS) o[d] = __float2half(0.0f);
+    }
+}
+
+void exl3_moe_rows
+(
+    const at::Tensor& x,
+    const at::Tensor& token_sorted,
+    const at::Tensor& seg_start,
+    const at::Tensor& seg_count,
+    at::Tensor out,
+    int64_t cmax
+)
+{
+    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    TORCH_CHECK_DTYPE(x, kHalf);
+    TORCH_CHECK_DTYPE(out, kHalf);
+    TORCH_CHECK_DTYPE(token_sorted, kLong);
+    TORCH_CHECK_DTYPE(seg_start, kLong);
+    TORCH_CHECK_DTYPE(seg_count, kLong);
+    TORCH_CHECK(x.is_contiguous() && x.dim() == 2 && out.is_contiguous() && out.dim() == 2 && out.size(1) == x.size(1),
+                "exl3_moe_rows: x [tokens, dim], out [rows, dim]");
+    TORCH_CHECK(token_sorted.is_contiguous() && seg_start.is_contiguous() && seg_count.is_contiguous() &&
+                seg_start.dim() == 1 && seg_count.dim() == 1 && seg_start.size(0) == seg_count.size(0),
+                "exl3_moe_rows: index tensors must be contiguous, one start and count per segment");
+    TORCH_CHECK(cmax >= 0, "exl3_moe_rows: negative cmax");
+    int64_t rows = out.size(0);
+    int dim = x.size(1);
+    int segs = seg_start.size(0);
+    if (!rows || !dim) return;
+    TORCH_CHECK(segs > 0, "exl3_moe_rows: no segments");
+    const bool vec = (dim % 8 == 0)
+        && ((uintptr_t) x.data_ptr() % 16 == 0)
+        && ((uintptr_t) out.data_ptr() % 16 == 0);
+    if (cmax > 0)
+    {
+        TORCH_CHECK(rows == (int64_t) segs * cmax, "exl3_moe_rows: padded out must have segs * cmax rows");
+        #define PADDED_ARGS                                                                                 \
+            (const half*) x.data_ptr(), (const int64_t*) token_sorted.data_ptr(),                           \
+            (const int64_t*) seg_start.data_ptr(), (const int64_t*) seg_count.data_ptr(),                   \
+            (half*) out.data_ptr(), (int) cmax, dim
+        if (vec)
+            exl3_moe_rows_padded_kernel<true><<<(int) rows, MOE_ROWS_THREADS, 0, stream>>>(PADDED_ARGS);
+        else
+            exl3_moe_rows_padded_kernel<false><<<(int) rows, MOE_ROWS_THREADS, 0, stream>>>(PADDED_ARGS);
+        #undef PADDED_ARGS
+    }
+    else
+    {
+        #define ROWS_ARGS                                                                                   \
+            (const half*) x.data_ptr(), (const int64_t*) token_sorted.data_ptr(),                           \
+            (const int64_t*) seg_start.data_ptr(), (const int64_t*) seg_count.data_ptr(),                   \
+            (half*) out.data_ptr(), segs, dim
+        // 16-byte copies when every row starts on a 16-byte boundary
+        if (vec)
+            exl3_moe_rows_kernel<true><<<(int) rows, MOE_ROWS_THREADS, 0, stream>>>(ROWS_ARGS);
+        else
+            exl3_moe_rows_kernel<false><<<(int) rows, MOE_ROWS_THREADS, 0, stream>>>(ROWS_ARGS);
+        #undef ROWS_ARGS
+    }
     cuda_check(cudaPeekAtLastError());
 }

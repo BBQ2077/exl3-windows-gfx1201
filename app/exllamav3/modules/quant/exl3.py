@@ -1,17 +1,25 @@
 from __future__ import annotations
 import torch
 from ...model.config import Config
-from .exl3_lib.quantize import frac_k, preapply_had_l, preapply_had_r, had_k, had_n
+from .exl3_lib.quantize import frac_k, preapply_had_l_, preapply_had_r_, had_k, had_n
 from ...ext import exllamav3_ext as ext
 from ...util.tensor import g_tensor_cache
+from ...util.backend import INT8_PREFILL_MODE, ROCM, compute_capability, gfx_arch
 import os
 from ...util import profile_opt
 
 AUTO_RECONSTRUCT_THRESHOLD = 144
 MAX_RECONSTRUCT_SLICE_N = 32768
+INT8_RECONSTRUCT_SLICE_N = int(os.environ.get("EXL3_INT8_SLICE_N", "32768"))
 RECONSTRUCT_SLICE_GRANULARITY_N = 128
 
 no_fused_reconstruct = os.environ.get("EXL3_NO_FUSED_RECONSTRUCT", "0") != "0"
+# INT8 Tensor-Core prefill path (CUDA-only, mul1 codebook):
+#   0: disabled (FP16 reconstruct + hgemm_recon)
+#   1: custom mma.m16n8k32 GEMM with fused output Hadamard epilogue (default on CUDA sm_80+, zero int32 scratch)
+#   2: cublasLtMatmul INT8->INT32 + separate Hadamard dequant (for A/B comparison)
+int8_prefill_mode = INT8_PREFILL_MODE
+int8_prefill_max_k = float(os.environ.get("EXL3_INT8_PREFILL_MAX_K", "5"))
 
 class LinearEXL3:
 
@@ -81,6 +89,7 @@ class LinearEXL3:
         assert self.frac is None or self.mul1, f"{key}: half-integer bitrate {self.K} requires the mul1 codebook"
 
         self._fused_reconstruct = None
+        self._fused_reconstruct_min_rows = 1024
         self.bsz1_xh_args = (self.trellis.device, (1, self.in_features), self.out_dtype)
         # K is the bitrate (int, or float for the half-integer rates); the C++ side decomposes it
         self.bc = ext.BC_LinearEXL3(
@@ -163,14 +172,93 @@ class LinearEXL3:
         return expanded.contiguous().to(device)
 
 
+    def _int8_prefill_eligible(self) -> bool:
+        if int8_prefill_mode == 0 or not getattr(ext, "HAS_INT8_PREFILL", False):
+            return False
+        if not (self.mul1 and not self.mcg and self.K <= int8_prefill_max_k):
+            return False
+        if self.in_features % 128 != 0 or self.out_features % 128 != 0:
+            return False
+        if int8_prefill_mode == 1:
+            if ROCM:
+                arch = gfx_arch(self.trellis.device)
+                if not arch.startswith(("gfx11", "gfx12")):
+                    return False
+            elif compute_capability(self.trellis.device) < (8, 0):
+                return False
+        return True
+
+
+    def can_int8_prefill(self, rows: int, params: dict) -> bool:
+        if not self._int8_prefill_eligible():
+            return False
+        if "ovr" in params:
+            ovr = params["ovr"]
+            if self.key in ovr and ovr[self.key].inner is not self:
+                return False
+        if not params.get("reconstruct"):
+            if rows <= AUTO_RECONSTRUCT_THRESHOLD or self.config.infer_params.no_reconstruct:
+                return False
+        return True
+
+
+    def reconstruct_igemm_quantized(
+        self,
+        xq: torch.Tensor,
+        row_scales: torch.Tensor,
+        out_shape: tuple,
+        out_dtype: torch.dtype | None,
+    ) -> torch.Tensor:
+        rows = xq.shape[0]
+        y = torch.empty(out_shape, dtype = out_dtype or self.default_out_dtype, device = xq.device)
+        y_ = y.view(rows, self.out_features)
+
+        max_slice = max(128, (INT8_RECONSTRUCT_SLICE_N // 128) * 128)
+        if self.out_features <= max_slice:
+            slice_n = self.out_features
+        else:
+            # Balanced slices (128-aligned) to avoid a tiny SM-starving tail slice
+            n_slices = (self.out_features + max_slice - 1) // max_slice
+            slice_n = ((self.out_features + n_slices - 1) // n_slices + 127) // 128 * 128
+        max_n = min(self.out_features, slice_n)
+        wq_ = g_tensor_cache.get_scratch(self.trellis.device, max_n * self.in_features, torch.int8, "int8_wq", rows)
+        use_fused_igemm = (int8_prefill_mode == 1)
+        c_i32_ = None if use_fused_igemm else g_tensor_cache.get_scratch(xq.device, rows * max_n, torch.int32, "int8_c32", rows)
+
+        for n_start in range(0, self.out_features, slice_n):
+            n_end = min(n_start + slice_n, self.out_features)
+            n_slice = n_end - n_start
+            wq = wq_[:self.in_features * n_slice].view(n_slice, self.in_features)
+            w_scale = ext.reconstruct_int8_slice(wq, self.trellis, self.K, False, True, n_start)
+            y_slice = y_ if (n_start == 0 and n_end == self.out_features) else y_[:, n_start:n_end]
+            svh_slice = self.svh if (n_start == 0 and n_end == self.out_features) else self.svh[n_start:n_end]
+            if use_fused_igemm:
+                ext.igemm_had_dequant(xq, wq, y_slice, row_scales, svh_slice, w_scale)
+            else:
+                c_i32 = c_i32_[:rows * n_slice].view(rows, n_slice)
+                ext.igemm_recon(xq, wq, c_i32)
+                ext.had_r_128_dequant_int32(c_i32, y_slice, row_scales, svh_slice, w_scale)
+
+        if self.bias is not None:
+            y += self.bias
+        return y
+
+
     def reconstruct_hgemm(self, x: torch.Tensor, out_dtype):
 
         shape = x.shape
         rows = x.numel() // shape[-1]
         out_shape = shape[:-1] + (self.out_features,)
         x = x.view(rows, self.in_features)
-        y = torch.empty(out_shape, dtype = out_dtype or self.default_out_dtype, device = x.device)
 
+        if self._int8_prefill_eligible() and x.dtype == torch.half:
+            xc = x if x.is_contiguous() else x.contiguous()
+            xq = g_tensor_cache.get_scratch(xc.device, rows * self.in_features, torch.int8, "int8_xq", rows).view(rows, self.in_features)
+            row_scales = g_tensor_cache.get_scratch(xc.device, rows, torch.float32, "int8_rs", rows)
+            ext.had_r_128_quant_int8(xc, xq, row_scales, self.suh, 1.0)
+            return self.reconstruct_igemm_quantized(xq, row_scales, out_shape, out_dtype)
+
+        y = torch.empty(out_shape, dtype = out_dtype or self.default_out_dtype, device = x.device)
         y_ = y.view(rows, self.out_features)
 
         # Fused path: reconstruct emits ORIGINAL-basis weights (both Hadamards + sign
@@ -183,10 +271,13 @@ class LinearEXL3:
                 self.in_features % 128 == 0 and self.out_features % 128 == 0
                 and not no_fused_reconstruct
             )
+            # On sm_80+ CUDA, MMA reconstruct_had_slice costs ~1.2x plain reconstruct (vs
+            # ~2.5-4x for the SIMT path on < sm_80 / ROCm), shifting breakeven down to ~128 rows
+            self._fused_reconstruct_min_rows = (
+                128 if (not ROCM and compute_capability(self.trellis.device) >= (8, 0)) else 1024
+            )
 
-        # The fused kernel costs ~4x plain reconstruct (k*n-proportional) while the saved
-        # had launches scale with rows*(k+n); breakeven is rows ~400-900 across shapes
-        use_fused = self._fused_reconstruct and rows >= 1024
+        use_fused = self._fused_reconstruct and rows >= self._fused_reconstruct_min_rows
 
         if use_fused:
             xh = x
@@ -230,6 +321,39 @@ class LinearEXL3:
         else:
             ext.reconstruct_slice(w, self.trellis, self.K, self.mcg, self.mul1, n_start)
 
+    def reconstruct_columns(self, cols: torch.Tensor, out: torch.Tensor, max_blocks: int = 64):
+        """
+        Original-basis weight columns (in_features, len(cols)) for the given column indices, written into out.
+        A column leaves the trellis only together with its 128-wide output Hadamard block, so the blocks holding
+        at least one requested column are reconstructed (rotated basis) into a stacked buffer, the Hadamards and
+        sign/scale vectors are applied to the stack as in get_weight_tensor, and the columns are gathered. Blocks
+        are processed in groups to bound the fp32 transient
+        """
+        k = self.in_features
+        order = torch.argsort(cols)
+        sorted_cols = cols[order]
+        blocks = torch.unique_consecutive(sorted_cols // 128)
+        block_list = blocks.tolist()
+        suh = self.suh.unsqueeze(1)
+        for g in range(0, len(block_list), max_blocks):
+            grp = block_list[g:g + max_blocks]
+            # The kernel writes a contiguous (k, 128) slab; the stack is re-laid as (k, blocks * 128) afterwards
+            stack = torch.empty((len(grp), k, 128), dtype = torch.half, device = self.trellis.device)
+            for bi, b in enumerate(grp):
+                ext.reconstruct_slice(stack[bi], self.trellis, self.K, self.mcg, self.mul1, b * 128)
+            w = stack.permute(1, 0, 2).reshape(k, 128 * len(grp))
+            w = preapply_had_l_(w, had_k)
+            w *= suh
+            w = preapply_had_r_(w, had_n)
+            svh_idx = (torch.tensor(grp, device = w.device).unsqueeze(1) * 128 + torch.arange(128, device = w.device)).view(-1)
+            w *= self.svh[svh_idx].unsqueeze(0)
+            # Requested columns inside this group: block index -> stacked offset
+            lo, hi = grp[0] * 128, (grp[-1] + 1) * 128
+            sel = ((sorted_cols >= lo) & (sorted_cols < hi)).nonzero().squeeze(1)
+            pos = torch.searchsorted(torch.tensor(grp, device = w.device), sorted_cols[sel] // 128) * 128 + sorted_cols[sel] % 128
+            out[:, order[sel]] = w[:, pos]
+
+
     def get_inner_weight_tensor(self, n_offset: int = 0, n_features: int | None = None):
         w = torch.empty((self.in_features, self.out_features), dtype = torch.half, device = self.trellis.device)
         self._reconstruct_inner(w, 0)
@@ -241,9 +365,9 @@ class LinearEXL3:
         suh = self.unpack_bf(self.su).unsqueeze(1) if self.su else self.suh.unsqueeze(1)
         svh = self.unpack_bf(self.sv).unsqueeze(0) if self.sv else self.svh.unsqueeze(0)
         w = self.get_inner_weight_tensor()
-        w = preapply_had_l(w, had_k)
+        w = preapply_had_l_(w, had_k)
         w *= suh
-        w = preapply_had_r(w, had_n)
+        w = preapply_had_r_(w, had_n)
         w *= svh
         # w *= self.scale
         return w
@@ -296,7 +420,6 @@ class LinearEXL3:
     @staticmethod
     def tp_import_split(local_context, exported, plan, split):
         consumer = local_context["consumer"]
-        device = local_context["device"]
         id_suh = exported["suh"]
         id_svh = exported["svh"]
         id_trellis = exported["trellis"]
@@ -350,7 +473,6 @@ class LinearEXL3:
     @staticmethod
     def tp_import_split_n(local_context, exported, plan, splits, dbg = False):
         consumer = local_context["consumer"]
-        device = local_context["device"]
         id_suh = exported["suh"]
         id_svh = exported["svh"]
         id_trellis = exported["trellis"]

@@ -15,6 +15,12 @@ HALF_RATES = (1.5, 2.5, 3.5)
 CAP = 128
 
 
+@pytest.fixture(autouse = True)
+def _pin_fp16_moe(monkeypatch):
+    # These tests check against the fp16 reference at 0.3% tolerance; keep the RDNA4-default INT8 MoE path off.
+    monkeypatch.setenv("EXL3_ROCM_MOE_INT8", "0")
+
+
 @pytest.mark.parametrize("K", HALF_RATES)
 @pytest.mark.parametrize("dims", [(256, 128), (512, 256)])   # N = 128 and N = 256 tile shapes
 def test_fused_prefill_instances(device, K, dims):
@@ -41,8 +47,8 @@ def test_fused_prefill_instances(device, K, dims):
 
     def launch(tabs_, K_down, lo, hi, m_tile, out):
         ext.exl3_moe(y, out, expert_count, token_sorted, weight_sorted, *bufs, 0, K, K, K_down,
-                     *tabs_["g"], *tabs_["u"], *tabs_["d"], False, True, False, True, False, True, 0.0, -1,
-                     None, None, lo, hi, m_tile)
+                     *tabs_["g"], *tabs_["u"], *tabs_["d"], False, True, False, True, False, True, 0.0, 0.0, -1,
+                     None, None, lo, hi, m_tile, None)
 
     ref = ref_of(exd, K)
     scale = ref.abs().max().item()

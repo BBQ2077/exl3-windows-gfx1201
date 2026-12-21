@@ -6,7 +6,10 @@ from .. import Config, Model, Tokenizer
 from ..modules import Linear, Embedding
 from ..modules.linear import convert_exl3_group
 from ..modules.mlp import merge_out_sensitivity, finalize_out_sensitivity
-from ..modules.quant.exl3_lib.quantize import auto_split, get_temp_buffers
+from ..modules.quant.exl3_lib.quantize import auto_split, clear_temp_buffers
+from ..modules.quant.exl3_lib import quantize as exl3_quantize
+from ..util.memory import is_integrated_device
+from ..modules.quant.exl3_lib.hessian_packed import packed_numel
 from ..modules.quant import LinearFP16, LinearEXL3
 from ..util.progress import ProgressBar
 from ..util.memory import free_mem, malloc_trim
@@ -16,9 +19,11 @@ from ..util.measures import cosine_error, sqnr
 from .calibration_data import get_default_calibration, get_file_calibration
 from .compile import compile_model, dsize
 from .ngram import quantize_embedding
+from .moe_affinity import make_store as make_affinity_store, merge_stores as merge_affinity_stores, \
+    combine_down as combine_affinity_down, quantize_gate_up as quantize_affinity_gate_up
 from .allocation import create_q_strategy, create_q_strategy_from_recipe, print_strategy, HALF_RATES
 from ..loader.safetensors_alt import save_file, safe_open
-import os, shutil
+import contextlib, os, shutil, signal
 import json
 import threading
 from pathlib import Path
@@ -78,7 +83,7 @@ parser.add_argument("-rcp", "--recipe", type = str, default = None, help = "Per-
 parser.add_argument("-hb", "--head_bits", type = float, default = None, help = "Bits per weight, output (head) layer: 1-8, 1.5/2.5/3.5 (mul1 codebook), or 16 to store unquantized, default: 6")
 parser.add_argument("-mb", "--mtp_bits", type = float, default = None, help = "Bits per weight, MTP layers: 1-8, 1.5/2.5/3.5 (mul1 codebook), or 16 to store unquantized, default: 4")
 parser.add_argument("-vb", "--vision_bits", type = int, default = None, help = "Bits per weight, vision model layers, 1-8, or 16 to store unquantized, default: architecture's default (6 for validated towers, else 16)")
-parser.add_argument("-hq", "--hq", action = "store_true", help = "Increase bitrate of select layers for supported models (MoE mostly)")
+parser.add_argument("-hq", "--hq", type = int, nargs = "?", const = 1, default = 0, help = "Increase bitrate of select layers for supported models (MoE mostly): each promoted module's floor rises by its select_hq_bits above the base rate; -hq 2 doubles the promotion (-hq N: N times)")
 parser.add_argument("-ngb", "--ngram_bits", type = int, default = None, help = "Bits per weight for hashed n-gram embedding tables, 1-8, default: --bits rounded")
 parser.add_argument("-eb", "--embed_bits", type = int, default = None, help = "Bits per weight, token embedding table: 1-8, or 16 to store unquantized, default: 16")
 parser.add_argument("-ngf", "--ngram_file", type = str, default = None, help = "Pre-quantized n-gram table file (from util/convert_ngram.py) to use instead of quantizing the table")
@@ -95,9 +100,12 @@ parser.add_argument("-img", "--image_dump", action = "store_true", help = "Save 
 parser.add_argument("-cb", "--codebook", type = str, default = "mul1", help = "Codebook: mul1 (default), mcg or 3inst")
 parser.add_argument("-hess", "--hessians", type = str, default = None, help = "Directory of precomputed per-tensor Hessians (<key>.safetensors with hin (in, in) and/or hout (out, out), square or packed upper triangle, and/or hout_diag, e.g. YAQA-style Kronecker factors from a separate gradient pass, see util/yaqa_hessians.py). Tensors with hin skip the calibration forward passes; tensors with hout use two-sided LDLQ")
 parser.add_argument("-h1", "--hessians_one_sided", action = "store_true", help = "With --hessians: keep the regular one-sided LDLQ for tensors that have hout, leaving the output side to --out_scales yaqa")
-parser.add_argument("-sh", "--scaled_hessian", action = "store_true", help = "Factor the calibration Hessian per tensor with the tensor's input channel scales folded in, so LDLQ's error feedback weights each row by what its error costs at the output (one more Cholesky per tensor; experimental)")
+parser.add_argument("-mae", "--moe_affinity_eps", type = float, default = None, help = "Quantize each block-sparse expert against its own Hessian, with calibration tokens weighted by eps + the expert's routing weight relative to its mean (zero for tokens not routed to it, see conversion/moe_affinity.py). Typical eps: 0.01. Default (0): one shared gate/up Hessian per layer, unweighted")
+parser.add_argument("-mar", "--moe_affinity_rows", type = int, default = 262144, help = "With --moe_affinity_eps: sampled calibration tokens per layer for the per-expert gate/up Hessians, default 262144")
+parser.add_argument("-sh", "--scaled_hessian", action = argparse.BooleanOptionalAction, default = None, help = "Factor the calibration Hessian per tensor with the tensor's input channel scales folded in, so LDLQ's error feedback weights each row by what its error costs at the output (one more Cholesky per tensor). On by default, so -sh and --scaled_hessian are no-ops; --no-scaled_hessian shares one factorization per input instead")
 parser.add_argument("-hreg", "--hessians_reg", type = float, default = None, help = "Diagonal regularization of the output-side Hessian, relative to its mean diagonal (default: same as input side, 0.025). Larger values blend toward plain one-sided LDLQ")
 parser.add_argument("-pm", "--parallel_mode", action = "store_true", help = "Deprecated (no-op): parallel mode is now the default; layers with fewer tensors than devices fall back to tile splitting")
+parser.add_argument("--no_swap", action = "store_true", help = "Keep weights, Hessians and factors on the device between uses instead of swapping them to system memory (unified-memory systems, where a swap is a second copy in the same pool). Default on integrated GPUs")
 parser.add_argument("--max_module", type = int, help = "End quantization after this many modules, includes embedding and norm layers (for debug purposes)", default = None)
 
 group = parser.add_mutually_exclusive_group()
@@ -134,6 +142,51 @@ def load_dict(filename, args):
         return json.load(f)
 
 
+def _preserve_to_cpu(o):
+    if torch.is_tensor(o):
+        return o.detach().to("cpu")
+    if isinstance(o, dict):
+        return {k: _preserve_to_cpu(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return type(o)(_preserve_to_cpu(v) for v in o)
+    return o
+
+
+def save_preserves(quant_preserves, idx, filename: str, args):
+    """
+    What the last completed module preserved for the modules after it (params["quant_preserve"]: shared
+    K/V pools and index selections, carried mHC pre-weights, ...), per calibration row, so a resumed job can
+    start at a module that reads them. Nothing is written for models that preserve nothing
+    """
+    rows = [_preserve_to_cpu(qp.get(idx, {})) for qp in quant_preserves]
+    if any(rows):
+        torch.save({"idx": idx, "rows": rows}, os.path.join(args["work_dir"], filename))
+
+
+def load_preserves(args, job_state, num_rows):
+    """Preserved tensors of the checkpoint being resumed, as save_preserves wrote them, else empty"""
+    path = os.path.join(args["work_dir"], "ckpt", "preserve.pt")
+    if not job_state.get("next_module_idx") or not os.path.exists(path):
+        return [{} for _ in range(num_rows)]
+    saved = torch.load(path, map_location = "cpu")
+    assert saved["idx"] == job_state["next_module_idx"] - 1 and len(saved["rows"]) == num_rows, \
+        "ckpt/preserve.pt does not match the checkpoint"
+    return [{saved["idx"]: row} for row in saved["rows"]]
+
+
+def save_pending_captures(pending_H: dict, filename: str, args):
+    """Hessians of modules that are visited again before they quantize (see the conversion schedule in main)"""
+    if pending_H:
+        torch.save(pending_H, os.path.join(args["work_dir"], filename))
+
+
+def load_pending_captures(args, job_state) -> dict:
+    path = os.path.join(args["work_dir"], "ckpt/pending_h.pt")
+    if not job_state.get("next_module_idx") or not os.path.exists(path):
+        return {}
+    return torch.load(path, weights_only = False)
+
+
 def load_tensor(filename, args):
     path = os.path.join(args["work_dir"], filename)
     with safe_open(path, framework = "pt", device = "cpu") as f:
@@ -160,8 +213,31 @@ def save_tensor(tensor, filename: str, args):
         }, path)
     else:
         save_file({
-            f"tensor": tensor
+            "tensor": tensor
         }, path)
+
+
+def recover_checkpoint(work_dir):
+    """
+    Checkpoint saving swaps ckpt_new/ in with two renames (ckpt/ to ckpt_old/, then ckpt_new/ to ckpt/). An interrupt
+    or crash between them leaves no ckpt/. The first rename only runs once ckpt_new/ is complete, so restore that,
+    else the previous checkpoint in ckpt_old/. Runs before prepare_env, which would recreate ckpt/ empty; an empty
+    ckpt/ left by an earlier failed resume is removed first
+    """
+    ckpt_dir = os.path.join(work_dir, "ckpt")
+    if os.path.exists(os.path.join(ckpt_dir, "job.json")):
+        return
+    if os.path.isdir(ckpt_dir):
+        try:
+            os.rmdir(ckpt_dir)
+        except OSError:
+            return  # not empty: leave it for the user to inspect
+    for name in ("ckpt_new", "ckpt_old"):
+        candidate = os.path.join(work_dir, name)
+        if os.path.exists(os.path.join(candidate, "job.json")):
+            print(f" -- Restoring checkpoint from {name}")
+            os.rename(candidate, ckpt_dir)
+            return
 
 
 def prepare_env(args):
@@ -230,6 +306,7 @@ def prepare(args) -> (dict, dict, bool, str):
 
     in_args = { "work_dir": args.work_dir }
     if args.resume:
+        recover_checkpoint(args.work_dir)
         in_args = load_dict("args.json", in_args)
         in_args["work_dir"] = args.work_dir
 
@@ -244,9 +321,10 @@ def prepare(args) -> (dict, dict, bool, str):
         if arg in args and vars(args)[arg] is not None:
             new = vars(args)[arg]
             if arg in in_args and in_args[arg] != new:
-                if not new:
+                if not new and not (new is False and parser.get_default(arg) is None):
                     # An unset store_true flag (or a zero default) can't be told from "unspecified":
-                    # the resumed job's saved value stands (e.g. --hq stays on when resuming without it)
+                    # the resumed job's saved value stands (e.g. --hq stays on when resuming without it).
+                    # A boolean with a None default is only False when asked for
                     return
                 if can_override:
                     print(
@@ -270,7 +348,7 @@ def prepare(args) -> (dict, dict, bool, str):
         ("head_bits", False, recipe_head_bits or 6),
         ("mtp_bits", True, 4),
         ("vision_bits", True, 0),  # 0 = auto: architecture's default_vision_bits cap, or 16
-        ("hq", False, False),
+        ("hq", False, 0),
         ("ngram_bits", False, 0),  # 0 = auto: --bits rounded
         ("ngram_file", False, ""),
         ("embed_bits", False, 16),
@@ -285,7 +363,10 @@ def prepare(args) -> (dict, dict, bool, str):
         ("hessians", False, ""),
         ("hessians_reg", False, 0.025),
         ("hessians_one_sided", False, False),
-        ("scaled_hessian", False, False),
+        ("scaled_hessian", False, True),
+        ("moe_affinity_eps", False, 0),  # 0 = off
+        ("moe_affinity_rows", False, 262144),
+        ("no_swap", True, False),
     ]:
         override(arg_, can_override if not args.override_anyway else True, default)
 
@@ -297,10 +378,13 @@ def prepare(args) -> (dict, dict, bool, str):
             in_args[arg_] = int(v)
         elif not (half_ok and v in HALF_RATES):
             return None, None, False, f"--{arg_} must be an integer 1-8, 16, or one of {HALF_RATES} with the mul1 codebook, got {v}"
+    in_args["hq"] = int(in_args["hq"] or 0)   # jobs saved by older versions hold a bool
+    if in_args["hq"] < 0:
+        return None, None, False, f"--hq must be a positive promotion multiplier, got {in_args['hq']}"
     if in_args["embed_bits"] != 16 and not 1 <= in_args["embed_bits"] <= 8:
         return None, None, False, f"--embed_bits must be an integer 1-8, or 16, got {in_args['embed_bits']}"
     if recipe_tensors is not None and not half_ok and any(v in HALF_RATES for v in recipe_tensors.values()):
-        return None, None, False, f"Recipe uses half-integer bitrates, which need the mul1 codebook"
+        return None, None, False, "Recipe uses half-integer bitrates, which need the mul1 codebook"
 
     # Recipe strategy travels with the job; a stored map from a resumed job wins over the file
     if recipe_tensors is not None and "recipe_strategy" not in in_args:
@@ -319,9 +403,9 @@ def prepare(args) -> (dict, dict, bool, str):
 
     if args.resume:
         job_state = load_dict("ckpt/job.json", in_args)
-        print(f" -- Resuming existing job")
+        print(" -- Resuming existing job")
     else:
-        print(f" -- Creating new job")
+        print(" -- Creating new job")
         job_state = {
             "next_module_idx": 0,
             "q_strategy": None,
@@ -339,7 +423,7 @@ def prepare(args) -> (dict, dict, bool, str):
     print(f"    Target bitrate: {in_args['bits']} (decoder), {in_args['head_bits']} (head)")
     if in_args.get("recipe_strategy"):
         print(f"    Recipe: {in_args.get('recipe')} ({len(in_args['recipe_strategy'])} tensors)")
-    print(f"    Output scales: " + (
+    print("    Output scales: " + (
         "yaqa" if in_args["out_scales_hessian"] else
         {True: "always", False: "never", None: "auto"}[in_args["apply_out_scales"]]
     ))
@@ -363,22 +447,25 @@ def prepare(args) -> (dict, dict, bool, str):
 
 def get_base_model(args):
     config = Config.from_directory(args["in_dir"])
-    print(f" -- Loaded model config")
+    # Block-scaled fp4/fp8 checkpoint tensors stay packed in VRAM and dequantize per use (the capture and
+    # advance forwards run one projection at a time anyway); lossless, see LinearFP16Packed
+    config.infer_params.packed_fp16_source = True
+    print(" -- Loaded model config")
     print(f"    Architecture: {config.architecture}")
     model = Model.from_config(config)
     use_reference_state = not model.caps.get("uncalibrated_quantize", False)
     assert model.caps.get("can_quantize", True), "Cannot quantize this model type."
-    print(f" -- Created model instance:")
+    print(" -- Created model instance:")
     print(model.get_layout_tree(4))
     mtp_model = model.from_config(config, component = "mtp") if "mtp" in config.model_classes else None
     if mtp_model:
-        print(f" -- Created MTP model instance:")
+        print(" -- Created MTP model instance:")
         print(mtp_model.get_layout_tree(4))
     vision_bits = args.get("vision_bits", 0)
     assert vision_bits in (0, 16) or 1 <= vision_bits <= 8, \
-        f" ## --vision_bits must be 1-8, or 16 to store the vision model unquantized"
+        " ## --vision_bits must be 1-8, or 16 to store the vision model unquantized"
     if vision_bits not in (0, 16) and "vision" not in config.model_classes:
-        print(f" !! Warning, --vision_bits given but model has no vision component, ignoring")
+        print(" !! Warning, --vision_bits given but model has no vision component, ignoring")
         vision_bits = 16
     vision_model = model.from_config(config, component = "vision") \
         if vision_bits != 16 and "vision" in config.model_classes else None
@@ -395,7 +482,7 @@ def get_base_model(args):
         print(vision_model.get_layout_tree(4))
     if use_reference_state:
         tokenizer = Tokenizer.from_config(config)
-        print(f" -- Loaded tokenizer")
+        print(" -- Loaded tokenizer")
         print(f"    Vocab size: {tokenizer.actual_vocab_size}")
     else:
         tokenizer = None
@@ -403,14 +490,14 @@ def get_base_model(args):
         if config.rope_settings:
             config.rope_settings.print()
         else:
-            print(f" -- No RoPE settings")
+            print(" -- No RoPE settings")
     return config, model, mtp_model, vision_model, tokenizer, use_reference_state
 
 
 def prepare_state(args, job_state, config, model, tokenizer):
     idx = job_state["next_module_idx"]
     if idx == 0:
-        print(f" -- Preparing input state")
+        print(" -- Preparing input state")
         if args.get("cal_data"):
             print(f"    Calibration data: {args['cal_data']}")
             state = get_file_calibration(args, tokenizer)
@@ -418,18 +505,41 @@ def prepare_state(args, job_state, config, model, tokenizer):
             state = get_default_calibration(args, tokenizer)
         original_input_ids = None
     else:
-        if idx < len(model.modules):
-            print(f" -- Resuming at: {model.modules[idx].key}")
+        schedule = model.conversion_schedule()
+        if idx < len(schedule):
+            print(f" -- Resuming at: {model.modules[schedule[idx][0]].key}" +
+                  (f" (pass {schedule[idx][1] + 1})" if schedule[idx][1] else ""))
         else:
-            print(f" -- Resuming after: {model.modules[idx - 1].key}")
+            print(f" -- Resuming after: {model.modules[schedule[idx - 1][0]].key}")
         state = load_tensor("ckpt/state.safetensors", args)
         original_input_ids = load_tensor("ckpt/original_input_ids.safetensors", args)
     return state, original_input_ids
 
 
+# Set from the model's caps in main(). calibration_state_dtype: storage dtype of the calibration states between
+# modules, for models whose state is a wide stack (several hidden states per position). calibration_state_slot:
+# the slot of such a stack that the per-module error is measured on (the others pass through a module unchanged
+# and would dilute it)
+state_dtype = None
+state_slot = None
+
+def store_state(rs: torch.Tensor, dst: torch.Tensor | None = None) -> torch.Tensor:
+    if state_dtype is not None and rs.is_floating_point() and rs.dim() == 4 and rs.dtype != state_dtype:
+        rs = rs.to(state_dtype)
+    if (
+        dst is not None and dst.device.type == "cpu" and
+        dst.shape == rs.shape and dst.dtype == rs.dtype and dst.is_contiguous()
+    ):
+        dst.copy_(rs)
+        return dst
+    return rs.cpu()
+
+
 def get_state_error(x, ref):
-     x = x.view(-1, x.shape[-1]).float()
-     ref = ref.view(-1, ref.shape[-1]).float()
+     if state_slot is not None and x.dim() == 4:
+         x, ref = x[:, :, state_slot], ref[:, :, state_slot]
+     x = x.reshape(-1, x.shape[-1]).float()
+     ref = ref.reshape(-1, ref.shape[-1]).float()
      err = torch.linalg.norm(x - ref, 'fro') / torch.linalg.norm(ref, 'fro')
      sq = sqnr(x, ref)
      cos = cosine_error(x, ref)
@@ -503,7 +613,8 @@ def get_out_hessian_diags(args, linears):
     return diags
 
 
-def make_quant_args(args, idx, K, devices, device_ratios = None, out_sensitivity = None, out_hessian_diag = None):
+def make_quant_args(args, idx, K, devices, device_ratios = None, out_sensitivity = None, out_hessian_diag = None,
+                    key = None):
     quant_args = {
         "seed": idx,
         "K": K,
@@ -511,6 +622,7 @@ def make_quant_args(args, idx, K, devices, device_ratios = None, out_sensitivity
         "device_ratios": device_ratios,
         "apply_out_scales": args["apply_out_scales"],
         "debug_dir": os.path.join(args["work_dir"], "debug"),
+        "key": key,
     }
     if out_sensitivity is not None:
         quant_args["out_sensitivity"] = out_sensitivity
@@ -632,7 +744,8 @@ def quantize_linears_single(args, linears, config, strategy, idx, devices, devic
                     strategy[l.key],
                     *_tile_split_devices(l.weights_numel(), devices, device_ratios),
                     out_sensitivity = out_sens.get(l.key),
-                    out_hessian_diag = out_hess.get(l.key)
+                    out_hessian_diag = out_hess.get(l.key),
+                    key = l.key,
                 ) for l in group]
             with Timer() as t:
                 proxy_errs = convert_exl3_group(
@@ -643,10 +756,11 @@ def quantize_linears_single(args, linears, config, strategy, idx, devices, devic
                 )
                 for linear in group:
                     assert isinstance(linear.inner, LinearEXL3)
-                    linear.inner.swap_cpu()
+                    if not exl3_quantize.NO_SWAP: linear.inner.swap_cpu()
             time_str = f"  [{t.interval / len(group):4.2f} s]"
             for linear, quant_args, proxy_err in zip(group, quant_args_list, proxy_errs):
                 print_quantized_linear(config, linear, quant_args, proxy_err, time_str)
+            malloc_trim()
             continue
 
         linear = group[0]
@@ -663,7 +777,8 @@ def quantize_linears_single(args, linears, config, strategy, idx, devices, devic
                 strategy[linear.key],
                 *_tile_split_devices(linear.weights_numel(), devices, device_ratios),
                 out_sensitivity = out_sens.get(linear.key),
-                out_hessian_diag = out_hess.get(linear.key)
+                out_hessian_diag = out_hess.get(linear.key),
+                key = linear.key,
             )
 
             with Timer() as t:
@@ -678,8 +793,22 @@ def quantize_linears_single(args, linears, config, strategy, idx, devices, devic
                     save_reg = sr,
                 )
                 assert isinstance(linear.inner, LinearEXL3)
-                linear.inner.swap_cpu()
+                if not exl3_quantize.NO_SWAP: linear.inner.swap_cpu()
             print_quantized_linear(config, linear, quant_args, proxy_err, f"  [{t.interval:4.2f} s]")
+            malloc_trim()
+
+
+def abort_workers():
+    """
+    Ctrl-C while daemon worker threads may be inside long kernel launches: end the process without waiting for them.
+    A signal sent to one thread acts on the whole process (SIGTSTP suspends it). Dying by SIGINT, not exiting
+    normally, lets a calling shell loop stop too. A second Ctrl-C or a closed stdout cannot interrupt the exit.
+    """
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    with contextlib.suppress(OSError):
+        print("Aborted.", flush = True)
+    os.kill(os.getpid(), signal.SIGINT)
+    os._exit(130)
 
 
 def quantize_linears_parallel(args, linears, config, strategy, idx, devices, device_ratios, capture_H, state,
@@ -692,22 +821,11 @@ def quantize_linears_parallel(args, linears, config, strategy, idx, devices, dev
     allow_grouping = state is not None and not args["verbose"] and not args.get("hessians_two_sided")
     groups = group_quant_linears(linears, strategy, capture_H if allow_grouping else None)
 
-    # Split workload by group
-    all_dev_groups = [[] for _ in devices]
-
-    tot_numel = sum(linear.weights_numel() for linear in linears)
-    if device_ratios is None:
-        dev_numel = [tot_numel // len(devices) for _ in devices]
-    else:
-        tot_split = sum(device_ratios)
-        dev_numel = [tot_numel * r // tot_split for _, r in zip(devices, device_ratios)]
-
-    for group in groups:
-        g_numel = sum(linear.weights_numel() for linear in group)
-        fit = [d_numel - g_numel for d_numel in dev_numel]
-        bestfit = max(range(len(fit)), key = lambda x: fit[x])
-        dev_numel[bestfit] -= g_numel
-        all_dev_groups[bestfit].append(group)
+    # Dynamic work-stealing queue (largest groups first): avoids tail idle gaps when group counts
+    # don't divide evenly across GPUs or device speeds vary between gate/up and down groups
+    work_groups = sorted(groups, key = lambda g: -sum(l.weights_numel() for l in g))
+    work_idx = [0]
+    work_lock = threading.Lock()
 
     with progress_lock:
         curr_progress = 0
@@ -718,25 +836,35 @@ def quantize_linears_parallel(args, linears, config, strategy, idx, devices, dev
     # compiling a broken model at the end with only a warning in the scrollback
     errors = []
 
-    def work_thread(device_idx, dev_groups):
+    def work_thread(device_idx):
         try:
-            work_thread_(device_idx, dev_groups)
+            work_thread_(device_idx)
         except BaseException as e:
             errors.append(e)
 
-    def work_thread_(device_idx, dev_groups):
+    def work_thread_(device_idx):
         global curr_progress
 
         with torch.inference_mode():
             t0 = time.time()
-            work_numel = sum(l.weights_numel() for g in dev_groups for l in g)
+            work_numel = 0
 
-            for group in dev_groups:
+            while True:
+                if errors:
+                    return
+                with work_lock:
+                    gi = work_idx[0]
+                    if gi >= len(work_groups):
+                        break
+                    work_idx[0] = gi + 1
+                    group = work_groups[gi]
+
+                work_numel += sum(l.weights_numel() for l in group)
                 if len(group) > 1:
                     quant_args_list = [
                         make_quant_args(
                             args, idx, strategy[l.key], [device_idx],
-                            out_sensitivity = out_sens.get(l.key), out_hessian_diag = out_hess.get(l.key))
+                            out_sensitivity = out_sens.get(l.key), out_hessian_diag = out_hess.get(l.key), key = l.key)
                         for l in group
                     ]
                     proxy_errs = convert_exl3_group(
@@ -746,16 +874,20 @@ def quantize_linears_parallel(args, linears, config, strategy, idx, devices, dev
                     )
                     for linear, quant_args_local, proxy_err in zip(group, quant_args_list, proxy_errs):
                         assert isinstance(linear.inner, LinearEXL3)
-                        linear.inner.swap_cpu()
+                        if not exl3_quantize.NO_SWAP: linear.inner.swap_cpu()
                         print_quantized_linear(config, linear, quant_args_local, proxy_err)
                         with progress_lock:
                             curr_progress += 1
+                    # The originals the group consumed are freed, but the host heap only hands them back
+                    # from its top: return what can be returned now rather than at the end of the module
+                    malloc_trim()
                     continue
 
                 linear = group[0]
                 quant_args_local = make_quant_args(
                     args, idx, strategy[linear.key], [device_idx],
-                    out_sensitivity = out_sens.get(linear.key), out_hessian_diag = out_hess.get(linear.key))
+                    out_sensitivity = out_sens.get(linear.key), out_hessian_diag = out_hess.get(linear.key),
+                    key = linear.key)
 
                 H_data_, quant_args_local["H_out"] = get_H_data(args, linear, capture_H, state)
                 proxy_err = linear.convert_exl3(
@@ -766,44 +898,37 @@ def quantize_linears_parallel(args, linears, config, strategy, idx, devices, dev
                     override_swap_device = device_idx
                 )
                 assert isinstance(linear.inner, LinearEXL3)
-                linear.inner.swap_cpu()
+                if not exl3_quantize.NO_SWAP: linear.inner.swap_cpu()
 
                 print_quantized_linear(config, linear, quant_args_local, proxy_err)
                 with progress_lock:
                     curr_progress += 1
+                malloc_trim()
 
-            # The device is idle from here until the slowest thread finishes; its measured speed
-            # steers the next module's split
-            torch.cuda.synchronize(torch.device(device_idx))
-            auto_split.report("quant_thread", device_idx, work_numel, time.time() - t0)
+            if work_numel:
+                torch.cuda.synchronize(torch.device(device_idx))
+                auto_split.report("quant_thread", device_idx, work_numel, time.time() - t0)
 
-    # Launch
+    # Launch up to min(len(devices), len(work_groups)) workers
     threads = []
-    for i, device_idx in enumerate(devices):
-        if len(all_dev_groups[i]):
-            t = threading.Thread(target = work_thread, args = (device_idx, all_dev_groups[i]))
-            t.daemon = True
-            threads.append(t)
-    for t in threads:
-        t.start()
-
+    for device_idx in devices[:len(work_groups)]:
+        t = threading.Thread(target = work_thread, args = (device_idx,))
+        t.daemon = True
+        threads.append(t)
     try:
+        for t in threads:
+            t.start()
         with ProgressBar(" -- Quantizing (parallel)", max_progress, transient = True) as progress:
             while any(t.is_alive() for t in threads) and not errors:
                 progress.update(curr_progress)
                 time.sleep(0.1)
-    except KeyboardInterrupt as e:
-        from signal import pthread_kill, SIGTSTP, SIGKILL
-        for t in threads:
-            pthread_kill(t.ident, SIGTSTP)
-            pthread_kill(t.ident, SIGKILL)
-        print("Aborted.")
-        sys.exit()
+    except KeyboardInterrupt:
+        abort_workers()
 
     if errors:
         # Abort immediately (the other workers' remaining groups are wasted work); the traceback
         # of the failing worker is what the user needs to see
-        print(f" !! Quantization worker failed, aborting job")
+        print(" !! Quantization worker failed, aborting job")
         raise errors[0]
 
     for t in threads:
@@ -839,34 +964,51 @@ def calibration_row_shards(num_rows, devices, device_ratios):
     return shards
 
 
-def load_parallel_calib_modules(replica_models, idx, devices, load_slice, source = None):
+def load_parallel_calib_modules(replica_models, idx, devices, load_slice, source = None, need_bytes = 0):
     """
-    Load replicas of module idx onto secondary devices for parallel calibration passes. Returns the list of
-    replica modules, or None if replication is unavailable (caller falls back to the serial path).
+    Load replicas of module idx onto secondary devices for parallel calibration passes. A device without room
+    for the module's weights (need_bytes, plus headroom for the pass) is left out, as is one whose load fails;
+    the rows are then split over the devices that hold a replica. Returns (replica modules or None when no
+    device took one, the devices holding the module with the primary first).
     """
+    used = [devices[0]]
     if not replica_models:
-        return None
+        return None, used
     replicas = []
-    try:
-        for rm, dev in zip(replica_models, devices[1:]):
-            rep = rm.modules[idx]
+    for rm, dev in zip(replica_models, devices[1:]):
+        rep = rm.modules[idx]
+        d = torch.device(dev)
+        if need_bytes and d.type == "cuda":
+            free, _ = torch.cuda.mem_get_info(d)
+            if free < need_bytes + (1 << 30):
+                print(f" !! No calibration replica of module {idx} on {dev}: {need_bytes >> 20} MiB of weights, "
+                      f"{free >> 20} MiB free")
+                continue
+        try:
             if source is None and rep.can_defer_load():
                 rm.config.stc.begin_deferred_load()
                 try:
-                    rep.load(torch.device(dev), load_slice = load_slice)
+                    rep.load(d, load_slice = load_slice)
                 finally:
                     rm.config.stc.end_deferred_load()
             else:
-                rep.load(torch.device(dev), load_slice = load_slice,
-                         **({"source": source} if source is not None else {}))
+                rep.load(d, load_slice = load_slice, **({"source": source} if source is not None else {}))
             replicas.append(rep)
-        return replicas
-    except Exception as e:
-        print(f" !! Parallel calibration disabled for module {idx}: {e}")
-        for rep in replicas:
+            used.append(dev)
+        except Exception as e:
+            print(f" !! No calibration replica of module {idx} on {dev}: {str(e).splitlines()[0][:160]}")
+            rm.config.stc.abort_deferred_load()
             rep.unload()
-        free_mem()
-        return None
+            free_mem()
+    return (replicas or None), used
+
+
+def _weight_bytes(module, tensors = None) -> int:
+    """Bytes a replica of the module will hold: the quantized tensors it loads from, else the linears' storage"""
+    if tensors:
+        vals = tensors.values() if isinstance(tensors, dict) else tensors
+        return sum(t.numel() * t.element_size() for t in vals if hasattr(t, "numel"))
+    return sum(m.storage_size() for m in module if isinstance(m, Linear))
 
 
 def run_row_workers(title, num_rows, workers, progress_count):
@@ -884,25 +1026,123 @@ def run_row_workers(title, num_rows, workers, progress_count):
                 errors.append(e)
         return inner
     threads = [threading.Thread(target = guard(w), daemon = True) for w in workers]
-    for t in threads:
-        t.start()
     try:
+        for t in threads:
+            t.start()
         with ProgressBar(title, num_rows) as progress:
             while any(t.is_alive() for t in threads):
                 progress.update(progress_count[0])
                 time.sleep(0.05)
             progress.update(progress_count[0])
     except KeyboardInterrupt:
-        from signal import pthread_kill, SIGTSTP, SIGKILL
-        for t in threads:
-            pthread_kill(t.ident, SIGTSTP)
-            pthread_kill(t.ident, SIGKILL)
-        print("Aborted.")
-        sys.exit()
+        abort_workers()
     for t in threads:
         t.join(timeout = 0.1)
     if errors:
         raise errors[0]
+
+
+def capture_passes(module, devices, headroom_min = 1536 << 20, headroom_frac = 0.06):
+    """
+    Split a module's Hessian capture into passes whose block-packed fp32 Hessians fit beside the loaded weights on
+    every device: a block-sparse layer captures one Hessian per expert down projection, which for hundreds of wide
+    experts is several times the weights. Returns one qmap set per pass, or [None] for a single
+    unrestricted pass. Measured after the module (and its replicas) are loaded; the headroom covers the
+    activations of the forward pass and the allocator's rounding of the Hessians.
+    """
+    sizes = {}
+    for m in module:
+        if isinstance(m, Linear) and m.qmap and m.qmap not in sizes:
+            sizes[m.qmap] = packed_numel(m.in_features) * 4
+    total = sum(sizes.values())
+    budget = None
+    for dev in devices:
+        d = torch.device(dev)
+        if d.type != "cuda":
+            continue
+        free, capacity = torch.cuda.mem_get_info(d)
+        b = free - max(headroom_min, int(capacity * headroom_frac))
+        budget = b if budget is None else min(budget, b)
+    if budget is None or total <= budget:
+        return [None]
+    budget = max(budget, max(sizes.values()))
+    passes, current, current_bytes = [], set(), 0
+    for qmap, nbytes in sizes.items():
+        if current and current_bytes + nbytes > budget:
+            passes.append(current)
+            current, current_bytes = set(), 0
+        current.add(qmap)
+        current_bytes += nbytes
+    if current:
+        passes.append(current)
+    print(f" -- Capturing in {len(passes)} passes: {total / 2**30:.1f} GB of Hessians, {budget / 2**30:.1f} GB free")
+    return passes
+
+
+def capture_module_serial(
+    model,
+    module,
+    state,
+    original_input_ids,
+    get_preserve,
+    put_preserve,
+    slicing,
+    current_slice,
+    title,
+    bad_rows,
+    capture_qmaps = None,
+    ref_pass = True,
+    aff_store = None,
+):
+    """Single-device Hessian capture over all calibration rows; see capture_module_parallel"""
+    capture_H = {}
+    capture_sens = {}
+    ref_states = {}
+    with ProgressBar(title, len(state)) as progress:
+        for i in range(len(state)):
+            progress.update(i)
+            if i in bad_rows:
+                continue
+            params = {
+                "attn_mode": "flash_attn_nc",
+                "capture": capture_H,
+                "capture_sens": capture_sens,
+                "activate_all_experts": model.calibration_all_experts,
+                # with every expert active the output is discarded (references are rerun with
+                # normal routing below), so block-sparse layers may skip computing it
+                "capture_only": model.calibration_all_experts,
+                "input_ids": original_input_ids[i],
+            }
+            if capture_qmaps is not None:
+                params["capture_qmaps"] = capture_qmaps
+            if aff_store is not None:
+                params["moe_affinity"] = aff_store
+            if slicing:
+                 params["q_mlp_slice"] = current_slice
+            get_preserve(i, params)
+            rs = module.prepare_for_device(state[i], params)
+            rs = module.forward(rs, params)
+            put_preserve(i, params)
+            if ref_pass and i < num_ref_states:
+                if model.calibration_all_experts:
+                    # Do not activate all experts for reference state, for error measurement
+                    params = {
+                        "attn_mode": "flash_attn_nc",
+                        "input_ids": original_input_ids[i],
+                    }
+                    if slicing:
+                        params["q_mlp_slice"] = current_slice
+                    get_preserve(i, params)
+                    rs = module.prepare_for_device(state[i], params)
+                    rs = module.forward(rs, params)
+                    put_preserve(i, params)
+                if torch.isfinite(rs).all().item():
+                    ref_states[i] = rs.cpu()
+                else:
+                    bad_rows.add(i)
+                    print(f" !! Non-finite reference state in calibration row {i}, excluding row")
+            rs = None
+    return capture_H, capture_sens, ref_states
 
 
 def capture_module_parallel(
@@ -918,12 +1158,16 @@ def capture_module_parallel(
     current_slice,
     title,
     bad_rows,
+    capture_qmaps = None,
+    ref_pass = True,
+    aff_stores = None,
 ):
     """
     Run the Hessian-capture forward pass with calibration rows split across devices, each device forwarding its
     shard through its own replica of the module. Per-device capture dicts are merged by summing H (the proxy is
     a plain sum over token batches), counts and inf/nan counters onto the primary device. The output sensitivity
-    accumulators of the gated MLPs merge the same way.
+    accumulators of the gated MLPs merge the same way. capture_qmaps limits the pass to a subset of the module's
+    Hessians (see capture_passes); the reference states are collected on the first pass only.
     """
     shards = calibration_row_shards(len(state), devices, device_ratios)
     captures = [{} for _ in modules]
@@ -947,15 +1191,22 @@ def capture_module_parallel(
                     "capture": captures[t_idx],
                     "capture_sens": captures_sens[t_idx],
                     "activate_all_experts": model.calibration_all_experts,
+                    # with every expert active the output is discarded (references are rerun with
+                    # normal routing below), so block-sparse layers may skip computing it
+                    "capture_only": model.calibration_all_experts,
                     "input_ids": original_input_ids[i],
                 }
+                if capture_qmaps is not None:
+                    params["capture_qmaps"] = capture_qmaps
+                if aff_stores is not None:
+                    params["moe_affinity"] = aff_stores[t_idx]
                 if slicing:
                     params["q_mlp_slice"] = current_slice
                 get_preserve(i, params)
                 rs = module.prepare_for_device(state[i], params)
                 rs = module.forward(rs, params)
                 put_preserve(i, params)
-                if i < num_ref_states:
+                if ref_pass and i < num_ref_states:
                     if model.calibration_all_experts:
                         # Do not activate all experts for reference state, for error measurement
                         params = {
@@ -992,12 +1243,22 @@ def capture_module_parallel(
         for qmap, hd in cap.items():
             if qmap not in capture_H:
                 hd["H"] = hd["H"].to(device)
+                if "H_aff" in hd:
+                    hd["H_aff"] = hd["H_aff"].to(device)
+                    hd["aff_sum"] = hd["aff_sum"].to(device)
                 hd["inf_nan"] = hd["inf_nan"].to(device)
                 hd["device"] = device
                 capture_H[qmap] = hd
             else:
                 m = capture_H[qmap]
                 m["H"] += hd["H"].to(device)
+                if "H_aff" in hd:
+                    if "H_aff" in m:
+                        m["H_aff"] += hd["H_aff"].to(device)
+                        m["aff_sum"] += hd["aff_sum"].to(device)
+                    else:
+                        m["H_aff"] = hd["H_aff"].to(device)
+                        m["aff_sum"] = hd["aff_sum"].to(device)
                 m["count"] += hd["count"]
                 m["num_total"] += hd["num_total"]
                 m["inf_nan"] += hd["inf_nan"].to(device)
@@ -1009,6 +1270,28 @@ def capture_module_parallel(
 
     # Keyed by row index: rows excluded as non-finite leave gaps, so a list would misalign
     return capture_H, capture_sens, ref_map
+
+
+def merge_capture(capture_H: dict, earlier: dict):
+    """Add the Hessians an earlier pass over the same module captured (a model that runs a range of layers more
+    than once, see Model.conversion_schedule) into this pass's capture dict; the proxy is a plain sum over
+    token batches, so passes merge exactly as device shards do"""
+    for qmap, hd in earlier.items():
+        m = capture_H.get(qmap)
+        if m is None:
+            capture_H[qmap] = hd
+            continue
+        m["H"] += hd["H"].to(m["H"].device)
+        if "H_aff" in hd:
+            if "H_aff" in m:
+                m["H_aff"] += hd["H_aff"].to(m["H_aff"].device)
+                m["aff_sum"] += hd["aff_sum"].to(m["aff_sum"].device)
+            else:
+                m["H_aff"], m["aff_sum"] = hd["H_aff"], hd["aff_sum"]
+        m["count"] += hd["count"]
+        m["num_total"] += hd["num_total"]
+        m["inf_nan"] += hd["inf_nan"].to(m["inf_nan"].device)
+    earlier.clear()
 
 
 def advance_state_parallel(
@@ -1031,7 +1314,10 @@ def advance_state_parallel(
     summed rfn/cos/sqnr over the reference rows and the number of rows measured. Rows in bad_rows are
     skipped; rows whose advanced state comes out non-finite are added to it.
     """
-    shards = calibration_row_shards(len(state), devices, device_ratios)
+    # Dynamic row work queue: advance_state_parallel is often PCIe-bound on wide multi-stream
+    # states, so pulling rows dynamically balances heterogeneous PCIe links without tail idle
+    next_row = [0]
+    num_rows = len(state)
     lock = threading.Lock()
     progress_count = [0]
     sums = [0.0, 0.0, 0.0, 0]
@@ -1039,9 +1325,12 @@ def advance_state_parallel(
     def make_worker(t_idx):
         def worker():
             module = modules[t_idx]
-            t0 = time.time()
-            done_rows = 0
-            for i in shards[t_idx]:
+            while True:
+                with lock:
+                    i = next_row[0]
+                    if i >= num_rows:
+                        break
+                    next_row[0] = i + 1
                 if i in bad_rows:
                     with lock:
                         progress_count[0] += 1
@@ -1050,18 +1339,22 @@ def advance_state_parallel(
                     "attn_mode": "flash_attn_nc",
                     "input_ids": original_input_ids[i],
                 }
-                state[i] = module.prepare_for_device(state[i], params)
                 row_bad = False
                 if i < num_ref_states or not is_last_module:
+                    cpu_state = state[i]
+                    x_dev = module.prepare_for_device(cpu_state, params)
                     get_preserve(i, params)
-                    rs = module.forward(state[i], params)
-                    if not torch.isfinite(rs).all().item():
+                    rs = module.forward(x_dev, params)
+                    finite_t = torch.isfinite(rs).all()
+                    state[i] = store_state(rs, cpu_state)
+                    if not finite_t.item():
                         row_bad = True
                         with lock:
                             bad_rows.add(i)
                         print(f" !! Non-finite hidden state in calibration row {i}, excluding row")
-                    state[i] = rs.cpu()
                     put_preserve(i, params)
+                    rs = None
+                    x_dev = None
                 ref = ref_states.get(i) if i < num_ref_states else None
                 if ref is not None and have_linears and not row_bad:
                     ref = ref.to(state[i].device)
@@ -1072,11 +1365,9 @@ def advance_state_parallel(
                         sums[1] += cos
                         sums[2] += sq
                         sums[3] += 1
-                done_rows += 1
                 with lock:
                     progress_count[0] += 1
             torch.cuda.synchronize(torch.device(devices[t_idx]))
-            auto_split.report("calib", devices[t_idx], done_rows, time.time() - t0)
         return worker
 
     run_row_workers(title, len(state), [make_worker(i) for i in range(len(modules))], progress_count)
@@ -1108,7 +1399,7 @@ def feedback_module(state, module, config, final_bpw, error, cos_error, sqnr_, m
     if state:
         print(
             f" -- Quantized: {module.key:{config.stc.max_key_len() + 8}}" +
-            (f"  bpw: {final_bpw:5.2f}" if final_bpw else f"  no_weights") +
+            (f"  bpw: {final_bpw:5.2f}" if final_bpw else "  no_weights") +
             (f"  rfn: {error:.6f}" if module.num_slices == 1 else "        rfn: N/A     ") +
             f"  cos: {cos_error:.6f}"
             f"  sqnr: {sqnr_:.6f}"
@@ -1119,7 +1410,7 @@ def feedback_module(state, module, config, final_bpw, error, cos_error, sqnr_, m
     else:
         print(
             f" -- Quantized: {module.key:{config.stc.max_key_len() + 8}}" +
-            (f"  bpw: {final_bpw:5.2f}" if final_bpw else f"  no_weights") +
+            (f"  bpw: {final_bpw:5.2f}" if final_bpw else "  no_weights") +
             f"  [{module_time:.2f} s]" +
             host_rss_str(),
             flush = True
@@ -1166,6 +1457,12 @@ def main(args, job_state):
 
     devices = [int(d) for d in args["devices"].split(",")]
     device = torch.device(devices[0])
+
+    # Unified memory: the host-memory parking below would copy within one pool
+    no_swap = bool(args.get("no_swap")) or all(is_integrated_device(d) for d in devices)
+    exl3_quantize.NO_SWAP = no_swap
+    if no_swap:
+        print(" -- Swapping to system memory disabled (" + ("--no_swap" if args.get("no_swap") else "integrated GPU") + ")")
     if args.get("device_ratios"):
         device_ratios = [int(d) for d in args["device_ratios"].split(",")]
         assert len(devices) == len(device_ratios), "--devices and --device_ratios must be same length"
@@ -1176,10 +1473,13 @@ def main(args, job_state):
     # workload reports per-device busy times, and subsequent modules divide work in proportion
     # to the measured speeds (see AutoSplit). Workload kinds are tracked separately since
     # per-unit costs differ between quantization and calibration forwards
-    def eff_ratios(kind):
-        if device_ratios is not None or len(devices) == 1:
-            return device_ratios
-        return auto_split.ratios(kind, devices)
+    def eff_ratios(kind, devs = None):
+        devs = devices if devs is None else devs
+        if device_ratios is not None:
+            return [device_ratios[devices.index(d)] for d in devs] if devs is not devices else device_ratios
+        if len(devs) == 1:
+            return None
+        return auto_split.ratios(kind, devs)
 
     last_auto_split = [None]
     def report_auto_split():
@@ -1240,7 +1540,7 @@ def main(args, job_state):
     args["final_bits"] = round(final_bpw, 2)
     print(" -- Quantization strategy, summary:")
     print(print_strategy(strategy))
-    print(f" -- Final bitrate (excluding head): {final_bpw:4.2f}" + (" (--hq enabled)" if hq else ""))
+    print(f" -- Final bitrate (excluding head): {final_bpw:4.2f}" + (f" (--hq {hq} enabled)" if hq > 1 else " (--hq enabled)" if hq else ""))
 
     # Models with a hashed n-gram embedding table get it quantized (or copied from --ngram_file)
     # into the output directory up front, so the calibration forward pass runs on the quantized
@@ -1265,7 +1565,7 @@ def main(args, job_state):
                 if job_state["next_module_idx"] == 0 else
                 [{} for _ in range(len(state))]
             )
-        quant_preserves = [{} for _ in range(len(state))]
+        quant_preserves = load_preserves(args, job_state, len(state))
         # Rows whose hidden state (or unquantized reference) has gone non-finite are excluded
         # from all further capture, state advancement and error measurement. Persisted through
         # checkpoints; the job aborts if more than 10% of all rows break
@@ -1277,12 +1577,18 @@ def main(args, job_state):
         state = None
         bad_rows = set()
 
+    # Every pass over a module starts from what the last pass over the previous step's module preserved. A step
+    # is one entry of the conversion schedule below; the layer instance of the step rides along here, since
+    # every calibration forward fetches its preserve first
     def get_preserve(si, params_):
-        params_.update(quant_preserves[si])
-        params_["quant_preserve"] = quant_preserves[si]
+        preserve = quant_preserves[si].get(step - 1, {})
+        params_.update(preserve)
+        params_["quant_preserve"] = dict(preserve)
+        if instance:
+            params_["layer_instance"] = instance
 
     def put_preserve(si, params_):
-        quant_preserves[si] = params_["quant_preserve"]
+        quant_preserves[si] = {step - 1: quant_preserves[si].get(step - 1, {}), step: params_["quant_preserve"]}
 
     # With multiple devices, run the capture and state-advance forward passes with calibration rows split
     # across replicas of the current module, one per device. Calibration rows are independent and the H proxy
@@ -1293,10 +1599,33 @@ def main(args, job_state):
     )
     replica_models = [Model.from_config(config) for _ in devices[1:]] if parallel_calib else []
 
-    # Iterate over modules
-    for idx, module in enumerate(model.modules):
+    # Affinity-weighted expert Hessians: per-layer store filled by the capture forward (see moe_affinity.py)
+    moe_aff_eps = args.get("moe_affinity_eps") or None
+    if moe_aff_eps is not None and state is not None:
+        assert model.calibration_all_experts, "--moe_affinity_eps needs a model calibrated with all experts active"
+        cal_tokens = sum(t.shape[-1] for t in original_input_ids if torch.is_tensor(t))
+        print(f" -- Affinity-weighted expert Hessians: eps {moe_aff_eps}, "
+              f"up to {args['moe_affinity_rows']:,} of {cal_tokens:,} calibration tokens sampled per layer")
 
-        get_temp_buffers.cache_clear()
+    # Conversion schedule: one (module index, layer instance, mode) per step, normally every module once in
+    # "full" mode (capture, quantize, advance on the quantized weights). A model that runs a range of layers
+    # several times (Model.conversion_schedule) visits those modules once per pass: the earlier visits are
+    # "capture" steps, which accumulate the Hessians and advance the state on the unquantized weights, and the
+    # last visit quantizes against the Hessians of all passes
+    global state_dtype, state_slot
+    state_dtype = model.caps.get("calibration_state_dtype")
+    state_slot = model.caps.get("calibration_state_slot")
+    schedule = model.conversion_schedule()
+    pending_H = load_pending_captures(args, job_state)
+    if any(mode == "capture" for _, _, mode in schedule):
+        assert moe_aff_eps is None, "--moe_affinity_eps is not implemented for models with repeated layers"
+
+    # Iterate over modules
+    for step, (idx, instance, mode) in enumerate(schedule):
+        module = model.modules[idx]
+        capture_step = mode == "capture"
+
+        clear_temp_buffers()
         free_mem()
 
         start_module_time = time.time()
@@ -1304,7 +1633,7 @@ def main(args, job_state):
             timed_blocks = 0
 
         # If resuming, skip along to checkpoint index
-        if idx < job_state["next_module_idx"]:
+        if step < job_state["next_module_idx"]:
             continue
 
         if args["max_module"] is not None and idx > args["max_module"]:
@@ -1323,7 +1652,8 @@ def main(args, job_state):
 
             # Load current module
             slice_str = f" (slice {current_slice + 1}/{module.num_slices})" if slicing else ""
-            print(f" -- Loading unquantized module: {module.key}" + slice_str)
+            pass_note = f" (pass {instance + 1})" if instance or capture_step else ""
+            print(f" -- Loading unquantized module: {module.key}" + slice_str + pass_note)
             # Deferred mode batches every tensor of the module into coalesced, multithreaded
             # engine reads; big sparse layers otherwise pay one synchronous round trip per
             # expert tensor, which is latency-bound on slow/network storage. can_defer_load()
@@ -1346,6 +1676,8 @@ def main(args, job_state):
                     print(f"     - Cloned {m.key} from {m.alt_key}")
             module.config.stc.close()
 
+            aff_store = None
+
             # Skip modules without quant targets
             qmaps = module.get_qmaps()
             if len(qmaps) > 0:
@@ -1354,78 +1686,98 @@ def main(args, job_state):
                 # are activated to ensure all down projections capture at least some calibration data. When the
                 # state is advanced later, only selected experts will be used.
                 if state is not None:
-                    capture_replicas = None
+                    capture_replicas, calib_devices = None, [module.device]
                     if parallel_calib and not module.caps.get("prefer_cpu"):
-                        capture_replicas = load_parallel_calib_modules(
-                            replica_models, idx, devices, current_slice if slicing else None)
+                        capture_replicas, calib_devices = load_parallel_calib_modules(
+                            replica_models, idx, devices, current_slice if slicing else None,
+                            need_bytes = _weight_bytes(module))
+                    # Hessians that will not fit beside the weights are captured in passes, each
+                    # swapped to system RAM before the next (see capture_passes)
+                    free_mem()
+                    passes = capture_passes(module, calib_devices if capture_replicas is not None else [module.device])
+                    capture_H = {}
+                    capture_sens = {}
+                    ref_states = {}
+                    # Affinity-weighted expert Hessians: one row-sample store per calibration device, merged
+                    # after the capture (see moe_affinity.py)
+                    aff_stores = None
+                    if moe_aff_eps is not None:
+                        aff_stores = [
+                            make_affinity_store(moe_aff_eps, args["moe_affinity_rows"], cal_tokens, seed = idx * 256 + d)
+                            for d in range(len(calib_devices))
+                        ]
+                    for pass_idx, pass_qmaps in enumerate(passes):
+                        pass_str = f" (pass {pass_idx + 1}/{len(passes)})" if len(passes) > 1 else ""
+                        title = f" -- Capturing: {module.key}" + slice_str + pass_str
+                        if capture_replicas is not None:
+                            pass_H, pass_sens, pass_ref = capture_module_parallel(
+                                model,
+                                [module] + capture_replicas,
+                                calib_devices,
+                                eff_ratios("calib", calib_devices),
+                                state,
+                                original_input_ids,
+                                get_preserve,
+                                put_preserve,
+                                slicing,
+                                current_slice,
+                                title,
+                                bad_rows,
+                                pass_qmaps,
+                                pass_idx == 0,
+                                aff_stores,
+                            )
+                        else:
+                            pass_H, pass_sens, pass_ref = capture_module_serial(
+                                model,
+                                module,
+                                state,
+                                original_input_ids,
+                                get_preserve,
+                                put_preserve,
+                                slicing,
+                                current_slice,
+                                title,
+                                bad_rows,
+                                pass_qmaps,
+                                pass_idx == 0,
+                                aff_stores[0] if aff_stores else None,
+                            )
+                        if aff_stores:
+                            n_aff = combine_affinity_down(pass_H, moe_aff_eps)
+                            if n_aff:
+                                print(f" -- Affinity-weighted down Hessians: {n_aff}")
+                        # Swap captured H to system RAM
+                        for k, v in pass_H.items():
+                            v["H_swap_device"] = v["H"].device
+                            if not no_swap:
+                                v["H"] = v["H"].cpu()
+                        capture_H.update(pass_H)
+                        merge_out_sensitivity(capture_sens, pass_sens)
+                        ref_states.update(pass_ref)
+                        pass_H = pass_sens = pass_ref = None
+                        if len(passes) > 1:
+                            free_mem()
                     if capture_replicas is not None:
-                        capture_H, capture_sens, ref_states = capture_module_parallel(
-                            model,
-                            [module] + capture_replicas,
-                            devices,
-                            eff_ratios("calib"),
-                            state,
-                            original_input_ids,
-                            get_preserve,
-                            put_preserve,
-                            slicing,
-                            current_slice,
-                            f" -- Capturing: {module.key}" + slice_str,
-                            bad_rows,
-                        )
                         for rep in capture_replicas:
                             rep.unload()
                         free_mem()
-                    else:
-                        with ProgressBar(f" -- Capturing: {module.key}" + slice_str, len(state)) as progress:
-                            capture_H = {}
-                            capture_sens = {}
-                            ref_states = {}
-                            for i in range(len(state)):
-                                progress.update(i)
-                                if i in bad_rows:
-                                    continue
-                                params = {
-                                    "attn_mode": "flash_attn_nc",
-                                    "capture": capture_H,
-                                    "capture_sens": capture_sens,
-                                    "activate_all_experts": model.calibration_all_experts,
-                                    "input_ids": original_input_ids[i],
-                                }
-                                if slicing:
-                                     params["q_mlp_slice"] = current_slice
-                                get_preserve(i, params)
-                                rs = module.prepare_for_device(state[i], params)
-                                rs = module.forward(rs, params)
-                                put_preserve(i, params)
-                                if i < num_ref_states:
-                                    if model.calibration_all_experts:
-                                        # Do not activate all experts for reference state, for error measurement
-                                        params = {
-                                            "attn_mode": "flash_attn_nc",
-                                            "input_ids": original_input_ids[i],
-                                        }
-                                        if slicing:
-                                            params["q_mlp_slice"] = current_slice
-                                        get_preserve(i, params)
-                                        rs = module.prepare_for_device(state[i], params)
-                                        rs = module.forward(rs, params)
-                                        put_preserve(i, params)
-                                    if torch.isfinite(rs).all().item():
-                                        ref_states[i] = rs.cpu()
-                                    else:
-                                        bad_rows.add(i)
-                                        print(f" !! Non-finite reference state in calibration row {i}, excluding row")
-                                rs = None
-                    print(f" -- Captured: {module.key}" + slice_str, flush = True)
+                    if aff_stores:
+                        aff_store = merge_affinity_stores(aff_stores)
+                        aff_stores = None
+                    if idx in pending_H:
+                        earlier_H, earlier_sens = pending_H.pop(idx)
+                        merge_capture(capture_H, earlier_H)
+                        merge_out_sensitivity(capture_sens, earlier_sens)
+                    print(f" -- Captured: {module.key}" + slice_str + pass_note, flush = True)
 
                     # More feedback
                     if len(capture_H):
                         hfb_keys = [re.sub(r'\d+', '*', k) for k in capture_H.keys()]
                         hfb_keys = sorted(list(set(hfb_keys)))
-                        print(f" -- Hessians: " + ", ".join(hfb_keys))
+                        print(" -- Hessians: " + ", ".join(hfb_keys))
                     else:
-                        print(f" !! Hessians: None")
+                        print(" !! Hessians: None")
 
                     # Check for infs or NaNs in H
                     for k, v in capture_H.items():
@@ -1434,10 +1786,15 @@ def main(args, job_state):
                             numel = v["num_total"]
                             print(f" !! Warning: {k} state has {infs:,} inf values and {nans:,} NaN values (out of {numel:,})")
 
-                    # Swap captured H to system RAM
-                    for k, v in capture_H.items():
-                        v["H_swap_device"] = v["H"].device
-                        v["H"] = v["H"].cpu()
+            if capture_step:
+                # Keep the Hessians for the pass that quantizes; the module stays loaded, unquantized, for
+                # the state advance below
+                assert state is not None and not slicing, "repeated layers need a calibrated, unsliced conversion"
+                pending_H[idx] = (capture_H, capture_sens)
+                capture_H = capture_sens = None
+                ref_states = {}
+                linears = []
+                continue
 
             # Get submodules to quantize
             linears = [m for m in module if isinstance(m, Linear) and m.qmap and m.device is not None]
@@ -1451,7 +1808,7 @@ def main(args, job_state):
 
             # Move original tensors to system RAM (load to GPU one by one when quantizing)
             for linear in linears:
-                linear.inner.swap_cpu()
+                if not exl3_quantize.NO_SWAP: linear.inner.swap_cpu()
 
             # Output sensitivity of the gate and up projections (auto output scales)
             out_sens = finalize_out_sensitivity(capture_sens) if capture_sens else None
@@ -1460,15 +1817,23 @@ def main(args, job_state):
             # Quantize: one linear per device in parallel when the layer has enough
             # tensors to occupy every device, else tile-split each tensor across devices
             # (single large tensors, e.g. lm_head)
-            if (
-                len(linears) >= len(devices) and
-                all(strategy[l.key] <= 8 for l in linears)
-            ):
-                quantize_linears_parallel(
-                    args, linears, config, strategy, idx, devices, eff_ratios("quant_thread"), capture_H, state, out_sens)
-            else:
-                quantize_linears_single(
-                    args, linears, config, strategy, idx, devices, eff_ratios("quant_tiles"), capture_H, state, out_sens)
+            def quantize_list(linears_, capture_H_):
+                if (
+                    len(linears_) >= len(devices) and
+                    all(strategy[l.key] <= 8 for l in linears_)
+                ):
+                    quantize_linears_parallel(
+                        args, linears_, config, strategy, idx, devices, eff_ratios("quant_thread"), capture_H_, state, out_sens)
+                else:
+                    quantize_linears_single(
+                        args, linears_, config, strategy, idx, devices, eff_ratios("quant_tiles"), capture_H_, state, out_sens)
+
+            # Gate/up projections of experts with affinity-weighted Hessians: per expert, a few at a time
+            if aff_store is not None and aff_store["layers"]:
+                linears = quantize_affinity_gate_up(module, linears, capture_H, aff_store, quantize_list, device)
+                aff_store = None
+            if linears:
+                quantize_list(linears, capture_H)
 
             # Collect converted module tensors
             for m in module:
@@ -1485,28 +1850,41 @@ def main(args, job_state):
             capture_H = None
             config.stc.close()
 
-        # Save layer tensors to working directory
-        clear_temp_files(args)
-        save_tensor(q_tensors, f"qtensors/{module.key}.safetensors", args)
+        if capture_step:
+            # Nothing quantized on this visit: the state advances through the loaded, unquantized module
+            final_bpw = None
+            free_mem()
+            advance_replicas, calib_devices = None, [module.device]
+            if parallel_calib and not module.caps.get("prefer_cpu"):
+                advance_replicas, calib_devices = load_parallel_calib_modules(
+                    replica_models, idx, devices, None, need_bytes = _weight_bytes(module))
+            config.stc.close()
+        else:
+            # Save layer tensors to working directory
+            clear_temp_files(args)
+            save_tensor(q_tensors, f"qtensors/{module.key}.safetensors", args)
 
-        # Output final bpw for layer
-        num_bytes = dsize(q_tensors)
-        num_bits = num_bytes * 8
-        final_bpw = num_bits / module.weights_numel() if module.weights_numel() else None
+            # Output final bpw for layer
+            num_bytes = dsize(q_tensors)
+            num_bits = num_bytes * 8
+            final_bpw = num_bits / module.weights_numel() if module.weights_numel() else None
 
-        # Reload module from memory
-        config.stc.set_new_tensors(q_tensors)
-        module.load(
-            torch.device("cpu") if module.caps.get("prefer_cpu") else device,
-            source = q_tensors,
-            keep_source_weights = True
-        )
-        advance_replicas = None
-        if state is not None and parallel_calib and not module.caps.get("prefer_cpu"):
-            advance_replicas = load_parallel_calib_modules(
-                replica_models, idx, devices, None, source = q_tensors)
-        config.stc.set_new_tensors(None)
-        del q_tensors
+            # Reload module from memory. The quantizer's per-device workspaces are done with: release them so the
+            # state-advance replicas find the room (they are rebuilt when the next module quantizes)
+            clear_temp_buffers()
+            free_mem()
+            config.stc.set_new_tensors(q_tensors)
+            module.load(
+                torch.device("cpu") if module.caps.get("prefer_cpu") else device,
+                source = q_tensors,
+                keep_source_weights = True
+            )
+            advance_replicas, calib_devices = None, [module.device]
+            if state is not None and parallel_calib and not module.caps.get("prefer_cpu"):
+                advance_replicas, calib_devices = load_parallel_calib_modules(
+                    replica_models, idx, devices, None, source = q_tensors, need_bytes = _weight_bytes(module, q_tensors))
+            config.stc.set_new_tensors(None)
+            del q_tensors
 
         # Advance state
         error = 0
@@ -1517,8 +1895,8 @@ def main(args, job_state):
                 error, cos_error, sqnr_, num_measured = advance_state_parallel(
                     model,
                     [module] + advance_replicas,
-                    devices,
-                    eff_ratios("calib"),
+                    calib_devices,
+                    eff_ratios("calib", calib_devices),
                     state,
                     original_input_ids,
                     get_preserve,
@@ -1526,7 +1904,7 @@ def main(args, job_state):
                     ref_states,
                     len(linears) > 0,
                     idx >= len(model.modules) - 1,
-                    f" -- Forward pass: {module.key}",
+                    f" -- Forward pass: {module.key}" + pass_note,
                     bad_rows,
                 )
                 for rep in advance_replicas:
@@ -1539,7 +1917,7 @@ def main(args, job_state):
                 check_bad_rows(bad_rows, len(state))
             else:
                 num_measured = 0
-                with ProgressBar(f" -- Forward pass: {module.key}", len(state)) as progress:
+                with ProgressBar(f" -- Forward pass: {module.key}" + pass_note, len(state)) as progress:
                     for i in range(len(state)):
                         progress.update(i)
                         if i in bad_rows:
@@ -1548,15 +1926,19 @@ def main(args, job_state):
                             "attn_mode": "flash_attn_nc",
                             "input_ids": original_input_ids[i],
                         }
-                        state[i] = module.prepare_for_device(state[i], params)
                         if i < num_ref_states or idx < len(model.modules) - 1:
+                            cpu_state = state[i]
+                            x_dev = module.prepare_for_device(cpu_state, params)
                             get_preserve(i, params)
-                            rs = module.forward(state[i], params)
-                            if not torch.isfinite(rs).all().item():
+                            rs = module.forward(x_dev, params)
+                            finite_t = torch.isfinite(rs).all()
+                            state[i] = store_state(rs, cpu_state)
+                            if not finite_t.item():
                                 bad_rows.add(i)
                                 print(f" !! Non-finite hidden state in calibration row {i}, excluding row")
-                            state[i] = rs.cpu()
                             put_preserve(i, params)
+                            rs = None
+                            x_dev = None
                         ref = ref_states.get(i) if i < num_ref_states else None
                         if ref is not None and len(linears) and i not in bad_rows:
                             ref = ref.to(state[i].device)
@@ -1576,7 +1958,11 @@ def main(args, job_state):
         # retains, not what the allocator happens to be holding
         malloc_trim()
         module_time = time.time() - start_module_time
-        feedback_module(state, module, config, final_bpw, error, cos_error, sqnr_, module_time)
+        if capture_step:
+            print(f" -- Advanced:  {module.key:{config.stc.max_key_len() + 8}}{pass_note}, Hessians kept"
+                  f"  [{module_time:.2f} s]" + host_rss_str(), flush = True)
+        else:
+            feedback_module(state, module, config, final_bpw, error, cos_error, sqnr_, module_time)
         report_auto_split()
         feedback_eta(idx, model, module_time)
 
@@ -1584,20 +1970,25 @@ def main(args, job_state):
         if not module.caps.get("retain_during_quant"):
             module.unload()
 
-        # Checkpoint
-        job_state["next_module_idx"] = idx + 1
+        # Checkpoint (next_module_idx counts schedule steps)
+        job_state["next_module_idx"] = step + 1
         if can_resume_quant and \
             time.time() > last_checkpoint_time + args["checkpoint_interval"] and \
             (args.get("last_checkpoint_index", -1) < 0 or idx <= args["last_checkpoint_index"]):
-            print(f" -- Saving checkpoint")
+            print(" -- Saving checkpoint")
             ckpt_dir = os.path.join(args["work_dir"], "ckpt")
             ckpt_dir_old = os.path.join(args["work_dir"], "ckpt_old")
             ckpt_dir_new = os.path.join(args["work_dir"], "ckpt_new")
-            os.makedirs(ckpt_dir_new, exist_ok = True)
+            if os.path.exists(ckpt_dir_new):
+                shutil.rmtree(ckpt_dir_new)
+            os.makedirs(ckpt_dir_new)
             job_state["bad_rows"] = sorted(bad_rows)
-            save_dict("ckpt_new/job.json", job_state, args)
             save_tensor(state, "ckpt_new/state.safetensors", args)
             save_tensor(original_input_ids, "ckpt_new/original_input_ids.safetensors", args)
+            save_preserves(quant_preserves, step, "ckpt_new/preserve.pt", args)
+            save_pending_captures(pending_H, "ckpt_new/pending_h.pt", args)
+            # Written last so recover_checkpoint() can treat job.json as the completion marker
+            save_dict("ckpt_new/job.json", job_state, args)
             if os.path.exists(ckpt_dir_old):
                 shutil.rmtree(ckpt_dir_old)
             os.rename(ckpt_dir, ckpt_dir_old)
@@ -1610,7 +2001,7 @@ def main(args, job_state):
 
         for idx, module in enumerate(side_model.modules):
             assert module.num_slices <= 1
-            get_temp_buffers.cache_clear()   # see main loop
+            clear_temp_buffers()   # see main loop
             free_mem()
             start_module_time = time.time()
 
@@ -1641,7 +2032,7 @@ def main(args, job_state):
 
             # Move original tensors to system RAM (load to GPU one by one when quantizing)
             for linear in linears:
-                linear.inner.swap_cpu()
+                if not exl3_quantize.NO_SWAP: linear.inner.swap_cpu()
 
             # Quantize (same dispatch as the main loop)
             if (

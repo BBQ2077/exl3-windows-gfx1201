@@ -5,6 +5,7 @@ import torch.nn.functional as F
 from ..model.config import Config
 from ..util.tensor import get_for_device, to2
 from . import Module, Linear
+from .linear import has_runtime_lora, lora_graphed, lora_epoch
 from ..ext import exllamav3_ext as ext
 from ..util.backend import QKV_SLICE
 from ..model.model_tp_alloc import TPAllocation
@@ -29,6 +30,9 @@ _proj_dtype = torch.float if os.environ.get("EXL3_GDN_PROJ_FP32", "0") != "0" el
 _gate_dtype = torch.float if os.environ.get("EXL3_GDN_GATE_FP32", "1") != "0" else torch.half
 # Prefill conv reads the projection output in place (token-major) instead of a transposed bf16 copy
 _conv_token_major = os.environ.get("EXL3_GDN_CONV_TOKEN_MAJOR", "1") != "0"
+# Prefill internal sub-chunk size (tokens across batch) for bounding projection/conv/norm scratch
+# on large chunks (e.g. 32k -> 8x4k); 0 disables
+_gdn_sub_chunk = int(os.environ.get("EXL3_PREFILL_SUB_CHUNK", "4096"))
 from ..model.model_tp_shared import TPTensorWrapper
 from .gated_delta_net_fn import causal_conv1d_update, gated_delta_rule_fn
 from ..cache.recurrent import (
@@ -38,7 +42,7 @@ from ..cache.recurrent import (
     new_checkpoint_handle,
 )
 from ..util import profile_opt
-from .attention_fn.bc_attn import MAX_BSZ as _BC_MAX_BSZ, MAX_QLEN as _BC_MAX_QLEN
+from .attention_fn.bc_attn import MAX_BSZ as _BC_MAX_BSZ, MAX_QLEN as _BC_MAX_QLEN, decode_slot_ok as _bc_slot_ok
 from ..cache.recurrent import host_copy
 
 
@@ -57,31 +61,25 @@ def _rewind_layers(layers, slot: int, last_history: int, num_tokens: int,
     state after the accepted prefix is rebuilt by replaying the scan over the staged inputs of
     that pass (batched_scan_replay, one launch per device and kernel geometry). A rewind of the
     whole pass (prefix 0) never happens: the first token of a pass is always kept"""
-    prefix = last_history + 1 - num_tokens
-    replay = last_history > 0 and num_tokens > 0
-    if replay:
-        assert spec_shape is not None and spec_row is not None, \
-            "GDN rewind: history was recorded but the pass staged no scan inputs to replay"
-    conv_by_device = {}
-    replay_by_key = {}
+    rewind_layers = []
     for l in layers:
-        if isinstance(l, GDNLayerState):
-            # l.device may be a plain string ("cuda:0") in some TP contexts rather than a
-            # torch.device, so normalize rather than assume a .index attribute
-            device_index = torch.device(l.device).index
-            cj = l.rewind_conv_job(slot, last_history, num_tokens)
-            if cj is not None:
-                conv_by_device.setdefault(device_index, []).append(cj)
-            if replay:
-                key = (device_index,) + l.scan_geometry()
-                replay_by_key.setdefault(key, []).append(
-                    l.replay_job(spec_row, prefix, spec_shape, base_row, scratch_row))
-        else:
+        if not isinstance(l, GDNLayerState):
             l.rewind(slot, last_history, num_tokens)
-    for device_index, jobs in conv_by_device.items():
-        ext.batched_conv_rewind(jobs, device_index)
-    for (device_index, kind, nk, nv, dk, dv, state_half), jobs in replay_by_key.items():
-        ext.batched_scan_replay(jobs, device_index, kind, nk, nv, dk, dv, state_half)
+        elif last_history > 0:
+            assert num_tokens == 0 or l.spec_shape == spec_shape, \
+                f"GDN replay: staged inputs are from a pass of shape {l.spec_shape}, rewind expects {spec_shape}"
+            rewind_layers.append(l.rewind_layer())
+    if rewind_layers:
+        if num_tokens > 0:
+            assert spec_shape is not None and spec_row is not None, \
+                "GDN rewind: history was recorded but the pass staged no scan inputs to replay"
+            bsz, seqlen, tstride = spec_shape
+            row = spec_row
+        else:
+            bsz, seqlen, tstride = spec_shape if spec_shape is not None else (0, 0, 1)
+            row = spec_row if spec_row is not None else 0
+        ext.rewind_recurrent_layers(rewind_layers, slot, last_history, num_tokens, row, bsz, seqlen, tstride,
+                                    base_row, scratch_row)
 
 
 def mp_cache_recurrent_rewind(local_context: dict, cache_id: int, slot: int, last_history, num_tokens,
@@ -189,11 +187,31 @@ class GDNState:
             if not self.cache.model.loaded_tp:
                 _rewind_layers(self.cache.get_all_recurrent_layers().values(), *args)
             else:
-                self.cache.model.tp_dispatch_all(mp_cache_recurrent_rewind, (id(self.cache),) + args)
+                # Queue the rewind to ride along on the next forward_tp/prefill_tp (or flush before
+                # any other TP recurrent-cache RPC), avoiding a dedicated pipe round-trip every step
+                self.cache.model.tp_pending_rewinds.append((id(self.cache),) + args)
             # The scratch row now holds the committed state: the whole pass, or the replayed
             # accepted prefix. It becomes the base row
             self.parity = 1 - self.parity
         self.position -= num_tokens
+        self.last_history = 0
+        self.spec_row = None
+        self.spec_shape = None
+
+
+    def discard(self):
+        """Discard the entire last speculative pass (prefix 0): restore conv rings from history,
+        leave the untouched base row as the live recurrent state (do not flip parity), and restore
+        position. Used by self-speculative drafters (SoloSpec) whose draft pass runs through the
+        target's GDN layers before causal verification."""
+        last_history = self.last_history
+        if last_history > 0:
+            num_tokens = last_history + 1
+            args = (self.slot, last_history, num_tokens, self.spec_row, self.spec_shape,
+                    self.base_row(), self.scratch_row())
+            assert not self.cache.model.loaded_tp, "GDN discard: tensor-parallel not supported"
+            _rewind_layers(self.cache.get_all_recurrent_layers().values(), *args)
+            self.position -= num_tokens
         self.last_history = 0
         self.spec_row = None
         self.spec_shape = None
@@ -205,18 +223,28 @@ class GDNState:
         return 0
 
 
-    def stash(self):
+    def stash_header(self):
         # A speculative pass whose outcome was never settled has its committed state in the
         # base row still, but its position already includes the provisional tokens
         assert self.last_history == 0, "GDN stash: state has an unsettled speculative pass (rewind() first)"
-        stashed = {
+        return {
             "position": self.position,
             "checkpoint_size": self.checkpoint_size
         }
+
+
+    def stash_layers(self, layers: dict):
+        return {
+            k: l.stash(self.slot, self.position, self.parity) if isinstance(l, GDNLayerState)
+            else l.stash(self.slot, self.position)
+            for k, l in layers.items()
+        }
+
+
+    def stash(self):
+        stashed = self.stash_header()
         if not self.cache.model.loaded_tp:
-            for k, l in self.cache.get_all_recurrent_layers().items():
-                stashed[k] = l.stash(self.slot, self.position, self.parity) if isinstance(l, GDNLayerState) \
-                    else l.stash(self.slot, self.position)
+            stashed.update(self.stash_layers(self.cache.get_all_recurrent_layers()))
         else:
             cp_handle = new_checkpoint_handle()
             self.cache.model.tp_dispatch_all(mp_cache_recurrent_stash_gdn,
@@ -296,13 +324,16 @@ class GDNLayerState:
         # step's inputs are contiguous and row b's token t is at t * bsz + b. The replay walks a
         # row's tokens with the matching stride (spec_shape). g is per head (GDN, Mamba2) or per
         # k-channel (KDA)
-        rows = max_batch_size * (max_history + 1)
+        self.num_householder = getattr(module, "num_householder", 1)
+        self.step_qkv_dim = getattr(module, "step_qkv_dim", module.fdim_qkv)
+        rows = max_batch_size * (max_history + 1) * self.num_householder
         self.g_width = module.num_v_heads * (module.k_head_dim if getattr(module, "kda", False) else 1)
-        self.spec_conv = torch.empty((rows, module.fdim_qkv), dtype = torch.bfloat16, device = "meta")
+        self.spec_conv = torch.empty((rows, self.step_qkv_dim), dtype = torch.bfloat16, device = "meta")
         self.spec_beta = torch.empty((rows, module.num_v_heads), dtype = torch.bfloat16, device = "meta")
         self.spec_g = torch.empty((rows, self.g_width), dtype = torch.float, device = "meta")
         # (bsz, tokens, token stride) of the pass the staging buffers currently hold
         self.spec_shape = None
+        self._rewind_layer = None
         self.device = None
         self.max_history = max_history
         self.max_batch_size = max_batch_size
@@ -340,6 +371,7 @@ class GDNLayerState:
         self.conv_state.zero_()
         self.recurrent_state.zero_()
         self.spec_shape = None
+        self._rewind_layer = None
         self.device = device
 
 
@@ -350,6 +382,7 @@ class GDNLayerState:
         self.spec_beta = torch.empty_like(self.spec_beta, device = "meta")
         self.spec_g = torch.empty_like(self.spec_g, device = "meta")
         self.spec_shape = None
+        self._rewind_layer = None
         self.device = None
 
 
@@ -372,12 +405,13 @@ class GDNLayerState:
         record of that shape for the rewind"""
         assert seqlen <= self.max_history + 1 and bsz <= self.max_batch_size, \
             f"speculative pass of {seqlen} tokens x {bsz} rows exceeds the cache's max_history {self.max_history} / max_batch_size {self.max_batch_size}"
-        n = bsz * seqlen
+        P = self.num_householder
+        n = bsz * seqlen * P
         self.spec_shape = (bsz, seqlen, 1)
         return (
-            self.spec_conv[:n].view(bsz, seqlen, -1),
-            self.spec_beta[:n].view(bsz, seqlen, -1),
-            self.spec_g[:n].view(bsz, seqlen, -1),
+            self.spec_conv[:n].view(bsz, seqlen * P, -1),
+            self.spec_beta[:n].view(bsz, seqlen * P, -1),
+            self.spec_g[:n].view(bsz, seqlen * P, -1),
         )
 
 
@@ -400,62 +434,36 @@ class GDNLayerState:
         )
 
 
-    def scan_geometry(self):
-        """(kind, num_k_heads, num_v_heads, k_head_dim, v_head_dim, state_half): the replay
-        kernel's selection; every job of one batched_scan_replay launch shares it"""
-        m = self.module
-        kind = 2 if getattr(m, "kda", False) else (1 if getattr(m, "mamba2", False) else 0)
-        return kind, m.num_k_heads, m.num_v_heads, m.k_head_dim, m.v_head_dim, self.recurrent_state.dtype == torch.half
-
-
-    def rewind_conv_job(self, slot: int, last_history: int, num_tokens: int):
-        """Job descriptor for the batched conv-state rewind kernel (ext.batched_conv_rewind),
-        computed without performing any copy. Addresses are integer arithmetic on the base
-        pointer: a rewind touches every GDN layer of the model, and indexing views cost ~10 us
-        per layer in Python."""
-        if last_history == 0:
-            return None
-        assert 0 <= num_tokens <= last_history, \
-            f"GDN conv rewind: {num_tokens} tokens outside the recorded history of {last_history}"
-        cs = self.conv_state
-        cdim = self.module.conv_kernel_size
-        p = cs.shape[-1] - num_tokens
-        es = cs.element_size()
-        base = cs.data_ptr() + slot * cs.stride(0) * es
-        return ext.ConvRewindJob(
-            base + (p - cdim) * cs.stride(2) * es,
-            base,
-            cs.shape[1],
-            cdim,
-            cs.stride(1),
-        )
-
-
-    def replay_job(self, spec_row: int, prefix: int, spec_shape: tuple, base_row: int, scratch_row: int):
-        """Job descriptor for the batched scan replay (ext.batched_scan_replay): rerun the scan
-        over the first `prefix` staged tokens of batch row `spec_row` of the last speculative
-        pass, from the pool row `base_row` into `scratch_row`. Same kernel, same inputs, same
-        initial state as that pass, so the result is the state it had after `prefix` tokens"""
-        assert self.spec_shape == spec_shape, \
-            f"GDN replay: staged inputs are from a pass of shape {self.spec_shape}, rewind expects {spec_shape}"
-        bsz, seqlen, tstride = spec_shape
-        assert 1 <= prefix <= seqlen and 0 <= spec_row < bsz
-        # Row-major pass: row b's tokens start at b * seqlen, one row apart; token-major: at b, bsz apart
-        r0 = spec_row * seqlen if tstride == 1 else spec_row
-        rs = self.recurrent_state
-        row_bytes = rs.stride(0) * rs.element_size()
-        m = self.module
-        D = getattr(m, "d_skip_f", None)
-        return ext.ScanReplayJob(
-            self.spec_conv.data_ptr() + r0 * self.spec_conv.stride(0) * self.spec_conv.element_size(),
-            self.spec_g.data_ptr() + r0 * self.spec_g.stride(0) * self.spec_g.element_size(),
-            self.spec_beta.data_ptr() + r0 * self.spec_beta.stride(0) * self.spec_beta.element_size(),
-            rs.data_ptr() + base_row * row_bytes,
-            rs.data_ptr() + scratch_row * row_bytes,
-            D.data_ptr() if D is not None else 0,
-            prefix,
-            tstride,
-        )
+    def rewind_layer(self):
+        """Addresses and geometry of this layer's buffers for ext.rewind_recurrent_layers, which a rewind calls over
+        every recurrent layer of the model: the torch accessors cost several us per layer, so they're read once per
+        allocation. Built on the first rewind, since Mamba2 allocates its skip scales after the state"""
+        if self._rewind_layer is None:
+            m = self.module
+            D = getattr(m, "d_skip_f", None)
+            # device may be a plain string ("cuda:0") in some TP contexts
+            self._rewind_layer = ext.RewindLayer(
+                device_index = torch.device(self.device).index,
+                conv = self.conv_state.data_ptr(),
+                conv_cols = self.conv_state.shape[-1],
+                conv_k = m.conv_kernel_size,
+                qkv = self.spec_conv.data_ptr(),
+                g = self.spec_g.data_ptr(),
+                beta = self.spec_beta.data_ptr(),
+                qkv_dim = m.fdim_qkv,
+                g_dim = self.g_width,
+                state = self.recurrent_state.data_ptr(),
+                D = D.data_ptr() if D is not None else 0,
+                kind = 2 if getattr(m, "kda", False) else (1 if getattr(m, "mamba2", False) else 0),
+                num_k_heads = m.num_k_heads,
+                num_v_heads = m.num_v_heads,
+                k_head_dim = m.k_head_dim,
+                v_head_dim = m.v_head_dim,
+                state_half = self.recurrent_state.dtype == torch.half,
+                step_qkv_dim = self.step_qkv_dim,
+                steps_per_token = self.num_householder,
+            )
+        return self._rewind_layer
 
 
     def stash(self, slot, position: int = 0, parity: int = 0):
@@ -489,13 +497,14 @@ class GDNLayerState:
         nk, nv, kd, vd = m.num_k_heads, m.num_v_heads, m.k_head_dim, m.v_head_dim
         gk = m.tp_k_heads_total
         G = nv // nk
-        assert m.fdim_qkv == 2 * nk * kd + nv * vd, "conv channel layout differs from q|k|v, cannot map the stash"
+        P = getattr(m, "num_householder", 1)
+        assert m.fdim_qkv == (1 + P) * nk * kd + P * nv * vd, "conv channel layout differs from q|k|v, cannot map the stash"
         return [
             {"dim": 2, "total": gk * G, "pieces": [(0, nv, first * G)]},
-            {"dim": 0, "total": 2 * gk * kd + gk * G * vd, "pieces": [
+            {"dim": 0, "total": (1 + P) * gk * kd + P * gk * G * vd, "pieces": [
                 (0, nk * kd, first * kd),
-                (nk * kd, 2 * nk * kd, (gk + first) * kd),
-                (2 * nk * kd, 2 * nk * kd + nv * vd, 2 * gk * kd + first * G * vd),
+                (nk * kd, (1 + P) * nk * kd, (gk + first * P) * kd),
+                ((1 + P) * nk * kd, m.fdim_qkv, (1 + P) * gk * kd + first * G * P * vd),
             ]},
         ]
 
@@ -527,6 +536,7 @@ class GatedDeltaNet(Module):
         rms_norm_eps: float,
         conv_kernel_size: int,
         beta_scale: float = 1.0,
+        num_householder: int = 1,
         key_a_log: str | None = None,
         key_dt_bias: str | None = None,
         key_conv1d: str | None = None,
@@ -537,6 +547,9 @@ class GatedDeltaNet(Module):
         key_fused_qkvz: str | None = None,
         key_qkv: str | None = None,
         key_qkv_alt: list | None = None,
+        key_q: str | None = None,
+        key_k: str | None = None,
+        key_v: str | None = None,
         key_z: str | None = None,
         key_b: str | None = None,
         key_a: str | None = None,
@@ -544,14 +557,21 @@ class GatedDeltaNet(Module):
         key_f_b: str | None = None,
         key_g_a: str | None = None,
         key_g_b: str | None = None,
+        key_f: str | None = None,
+        key_g: str | None = None,
         gate_lower_bound: float | None = None,
         key_norm: str | None = None,
+        norm_gate_first: bool = False,
+        norm_groups: int = 1,
         key_o: str | None = None,
         a_log: torch.Tensor | None = None,
         dt_bias: torch.Tensor | None = None,
         conv1d_weight: torch.Tensor | None = None,
         conv1d_bias: torch.Tensor | None = None,
         qkv_proj: Linear | None = None,
+        q_proj: Linear | None = None,
+        k_proj: Linear | None = None,
+        v_proj: Linear | None = None,
         z_proj: Linear | None = None,
         b_proj: Linear | None = None,
         a_proj: Linear | None = None,
@@ -564,6 +584,7 @@ class GatedDeltaNet(Module):
         qmap: str | None = None,
         out_dtype: torch.dtype | None = None,
         select_hq_bits: int = 0,
+        qbits_key: str = "bits",
     ):
         super().__init__(config, key, None)
         self.module_name = "GatedDeltaNet"
@@ -581,18 +602,27 @@ class GatedDeltaNet(Module):
         self.k_dim = self.k_head_dim * self.num_k_heads
         self.v_dim = self.v_head_dim * self.num_v_heads
         self.beta_scale = beta_scale
+        self.num_householder = num_householder
+        self.norm_gate_first = norm_gate_first
+        self.norm_groups = norm_groups
 
         self.out_dtype = out_dtype
 
-        self.fdim_qkvz = 2 * self.num_k_heads * self.k_head_dim + 2 * self.num_v_heads * self.v_head_dim
-        self.fdim_ba = 2 * self.num_v_heads
-        self.fdim_qkv = 2 * self.num_k_heads * self.k_head_dim + self.num_v_heads * self.v_head_dim
+        # Standard GDN has P=1; Gated DeltaProduct (NemoChonk / Mistral 5) has P=3 Householder
+        # updates per token, folded into length seqlen * P over standard GDN kernels.
+        self.step_qkv_dim = 2 * self.num_k_heads * self.k_head_dim + self.num_v_heads * self.v_head_dim
+        self.fdim_qkv = (1 + num_householder) * self.num_k_heads * self.k_head_dim + num_householder * self.num_v_heads * self.v_head_dim
+        self.fdim_qkvz = self.fdim_qkv + self.num_v_heads * self.v_head_dim
+        self.fdim_ba = (1 + num_householder) * self.num_v_heads
 
         # KDA mode (GLM5.3/Kimi linear attention): per-k-channel decay from a low-rank forget
         # gate (f_a/f_b + per-channel dt_bias + per-head A_log, "safe gate" when
         # gate_lower_bound is set), a low-rank sigmoid output gate (g_a/g_b) in place of z,
         # and in-kernel q/k l2norm. Shares the conv, projections, cache and rewind machinery
-        self.kda = key_f_a is not None
+        # Direct form (Ling 3.x, no_kda_lora): full-rank forget- and output-gate projections
+        # (key_f/key_g), quantized like the other projections
+        self.kda = key_f_a is not None or key_f is not None
+        self.kda_direct = key_f is not None
         self.gate_lower_bound = gate_lower_bound
         self.key_f_a = key_f_a
         self.key_f_b = key_f_b
@@ -602,7 +632,10 @@ class GatedDeltaNet(Module):
         if self.num_k_heads == 0:
             return
 
-        if self.kda:
+        if self.kda_direct:
+            assert key_g and not (key_f_a or key_f_b or key_g_a or key_g_b), \
+                "Direct KDA gates take key_f and key_g alone"
+        elif self.kda:
             assert key_f_b and key_g_a and key_g_b, \
                 "KDA mode requires key_f_a, key_f_b, key_g_a and key_g_b"
             assert (key_b or b_proj is not None) and not key_a, \
@@ -610,13 +643,19 @@ class GatedDeltaNet(Module):
             assert num_k_heads == num_v_heads and k_head_dim == v_head_dim, \
                 "KDA mode requires uniform head geometry"
 
-        if key_qkv or key_z:
+        if key_qkv or (key_z and not key_q):
             assert key_qkv and (key_z or self.kda), \
                 "GatedDeltaNet split qkv/z projections require both key_qkv and key_z"
+        if key_q or key_k or key_v:
+            assert key_q and key_k and key_v and key_z, \
+                "GatedDeltaNet separate q/k/v projections require key_q, key_k, key_v, and key_z"
         if (key_b or key_a) and not self.kda:
             assert key_b and key_a, \
                 "GatedDeltaNet split b/a projections require both key_b and key_a"
 
+        self.q_proj = None
+        self.k_proj = None
+        self.v_proj = None
         if key_fused_qkvz:
             self.qkvz_proj = Linear(
                 config,
@@ -626,11 +665,47 @@ class GatedDeltaNet(Module):
                 qmap = qmap + ".input",
                 out_dtype = torch.float,
                 select_hq_bits = select_hq_bits,
+                qbits_key = qbits_key,
                 qgroup = key + ".qkvz",
             )
             self.qkv_proj = None
             self.z_proj = None
             self.register_submodule(self.qkvz_proj)
+        elif q_proj is not None:
+            self.q_proj = q_proj
+            self.k_proj = k_proj
+            self.v_proj = v_proj
+            self.z_proj = z_proj
+            self.qkvz_proj = None
+            self.qkv_proj = None
+            for m in (self.q_proj, self.k_proj, self.v_proj, self.z_proj):
+                self.register_submodule(m)
+        elif key_q:
+            qmap_in = qmap + ".input" if qmap else None
+            self.q_proj = Linear(
+                config, f"{key}.{key_q}", hidden_size, self.k_dim,
+                qmap = qmap_in, out_dtype = torch.half, trim_padded_out = True,
+                select_hq_bits = select_hq_bits, qbits_key = qbits_key,
+            )
+            self.k_proj = Linear(
+                config, f"{key}.{key_k}", hidden_size, self.k_dim * num_householder,
+                qmap = qmap_in, out_dtype = torch.half, trim_padded_out = True,
+                select_hq_bits = select_hq_bits, qbits_key = qbits_key,
+            )
+            self.v_proj = Linear(
+                config, f"{key}.{key_v}", hidden_size, self.v_dim * num_householder,
+                qmap = qmap_in, out_dtype = torch.half, trim_padded_out = True,
+                select_hq_bits = select_hq_bits, qbits_key = qbits_key,
+            )
+            self.z_proj = Linear(
+                config, f"{key}.{key_z}", hidden_size, self.v_dim,
+                qmap = qmap_in, out_dtype = torch.float, trim_padded_out = True,
+                select_hq_bits = select_hq_bits, qbits_key = qbits_key,
+            )
+            self.qkvz_proj = None
+            self.qkv_proj = None
+            for m in (self.q_proj, self.k_proj, self.v_proj, self.z_proj):
+                self.register_submodule(m)
         elif qkv_proj:
             self.qkv_proj = qkv_proj
             self.z_proj = z_proj
@@ -647,6 +722,7 @@ class GatedDeltaNet(Module):
                 out_dtype = torch.float,
                 alt_key = None if not key_qkv_alt else [f"{key}.{x}" for x in key_qkv_alt],
                 select_hq_bits = select_hq_bits,
+                qbits_key = qbits_key,
                 qgroup = key + ".qkvz",
             )
             self.qkvz_proj = None
@@ -660,6 +736,7 @@ class GatedDeltaNet(Module):
                     qmap = qmap + ".input",
                     out_dtype = torch.float,
                     select_hq_bits = select_hq_bits,
+                    qbits_key = qbits_key,
                     qgroup = key + ".qkvz",
                 )
                 self.register_submodule(self.z_proj)
@@ -687,7 +764,7 @@ class GatedDeltaNet(Module):
             self.ba_proj = None
             self.register_submodule(self.b_proj)
         elif key_b:
-            self.b_proj = Linear(config, f"{key}.{key_b}", hidden_size, self.num_v_heads, qmap = None, out_dtype = torch.float, pad_to = 1)
+            self.b_proj = Linear(config, f"{key}.{key_b}", hidden_size, self.num_v_heads * num_householder, qmap = None, out_dtype = torch.float, pad_to = 1)
             self.a_proj = Linear(config, f"{key}.{key_a}", hidden_size, self.num_v_heads, qmap = None, out_dtype = torch.float, pad_to = 1)
             self.ba_proj = None
             self.register_submodule(self.b_proj)
@@ -700,7 +777,14 @@ class GatedDeltaNet(Module):
         # KDA low-rank forget-gate and output-gate projections. Kept in fp16 (qmap = None):
         # the reference fp8 checkpoints exclude them from quantization, which is a strong
         # sensitivity signal
-        if self.kda and f_a_proj is not None:
+        self.f_proj = self.g_proj = None
+        if self.kda_direct:
+            self.f_proj = Linear(config, f"{key}.{key_f}", hidden_size, self.k_dim, qmap = qmap, out_dtype = torch.float, select_hq_bits = select_hq_bits)
+            self.g_proj = Linear(config, f"{key}.{key_g}", hidden_size, self.v_dim, qmap = qmap, out_dtype = torch.float, select_hq_bits = select_hq_bits)
+            self.register_submodule(self.f_proj)
+            self.register_submodule(self.g_proj)
+            self.f_a_proj = self.f_b_proj = self.g_a_proj = self.g_b_proj = None
+        elif self.kda and f_a_proj is not None:
             # Prebuilt (TP import)
             self.f_a_proj = f_a_proj
             self.f_b_proj = f_b_proj
@@ -727,10 +811,13 @@ class GatedDeltaNet(Module):
                 f"{key}.{key_o}",
                 self.v_head_dim * self.num_v_heads,
                 hidden_size,
-                qmap = qmap + ".output",
+                qmap = qmap + ".output" if qmap else None,
                 out_dtype = self.out_dtype,
                 select_hq_bits = select_hq_bits,
+                qbits_key = qbits_key,
                 qgroup = key + ".o",
+                allow_input_padding = key_q is not None,
+                trim_padded_out = key_q is not None,
             )
             self.register_submodule(self.o_proj)
 
@@ -740,11 +827,14 @@ class GatedDeltaNet(Module):
         else:
             self.norm = GatedRMSNorm(
                 config, f"{key}.{key_norm}", self.rms_norm_eps, out_dtype = torch.half,
+                groups = norm_groups, gate_first = norm_gate_first,
                 gate_activation = "sigmoid" if self.kda else "silu")
             self.register_submodule(self.norm)
 
         self.a_log = None
         self.dt_bias = None
+        self.dt_bias_bc = None
+        self.dt_bias_bc_filled = False
         self.conv1d_weight = None
         self.conv1d_weight_flat = None
         self.conv1d_bias = None
@@ -769,11 +859,12 @@ class GatedDeltaNet(Module):
             self.key_conv1d_k_weight = None
             self.key_conv1d_v_weight = None
         else:
-            self.key_conv1d_weight = f"{key}.{key_conv1d}.weight"
-            self.key_conv1d_bias = f"{key}.{key_conv1d}.bias"
-            self.key_conv1d_q_weight = f"{key}.{key_conv1d_q}.weight" if key_conv1d_q else None
-            self.key_conv1d_k_weight = f"{key}.{key_conv1d_k}.weight" if key_conv1d_k else None
-            self.key_conv1d_v_weight = f"{key}.{key_conv1d_v}.weight" if key_conv1d_v else None
+            conv_key = key_conv1d or "conv1d"
+            self.key_conv1d_weight = f"{key}.{conv_key}.weight"
+            self.key_conv1d_bias = f"{key}.{conv_key}.bias"
+            self.key_conv1d_q_weight = f"{key}.{key_conv1d_q}" if key_conv1d_q else None
+            self.key_conv1d_k_weight = f"{key}.{key_conv1d_k}" if key_conv1d_k else None
+            self.key_conv1d_v_weight = f"{key}.{key_conv1d_v}" if key_conv1d_v else None
 
         self.conv_dim = self.k_head_dim * self.num_k_heads
 
@@ -784,6 +875,10 @@ class GatedDeltaNet(Module):
 
         self.bc = None
         self.bc_split = False
+        # Runtime LoRA routing, refreshed when an adapter is attached or detached (_lora_refresh)
+        self._lora_epoch = -1
+        self._lora_bc = True
+        self._lora_qkvz = False
         self.bsz1_pa_args = []
         self.ba_weight_t = None
         self.ba_bias = None
@@ -803,11 +898,23 @@ class GatedDeltaNet(Module):
                 self.o_proj.optimizer_targets(),
             ]]
 
+        if self.q_proj is not None:
+            in_group = (
+                self.q_proj.optimizer_targets()
+                + self.k_proj.optimizer_targets()
+                + self.v_proj.optimizer_targets()
+                + (self.z_proj.optimizer_targets() if self.z_proj is not None else [])
+            )
+            return [[in_group, self.o_proj.optimizer_targets()]]
+
         targets = []
         if self.qkv_proj is not None:
             targets.append(self.qkv_proj.optimizer_targets())
         if self.z_proj is not None:
             targets.append(self.z_proj.optimizer_targets())
+        if self.kda_direct:
+            targets.append(self.f_proj.optimizer_targets())
+            targets.append(self.g_proj.optimizer_targets())
         targets.append(self.o_proj.optimizer_targets())
         return [targets]
 
@@ -883,8 +990,17 @@ class GatedDeltaNet(Module):
             self.conv1d_weight_flat is not None and
             self.conv1d_weight_flat.dtype == torch.bfloat16 and
             (self.conv1d_bias is None or self.conv1d_bias.dtype == torch.bfloat16) and
-            self.dt_bias is not None and self.dt_bias.dtype == torch.bfloat16
+            self.dt_bias is not None and self.dt_bias.dtype in (torch.bfloat16, torch.float32)
         )
+
+        # Fused GDN ops read dt_bias as bf16; checkpoints like SenseNova-Loop store it in fp32.
+        # Allocate the bf16 shadow here and fill on first forward (dt_bias may still be deferred).
+        if self.dt_bias is not None and self.dt_bias.dtype != torch.bfloat16:
+            self.dt_bias_bc = torch.empty_like(self.dt_bias, dtype = torch.bfloat16)
+            self.dt_bias_bc_filled = False
+        else:
+            self.dt_bias_bc = None
+            self.dt_bias_bc_filled = True
 
         if is_quantized_split:
             # Merge the small unquantized b/a projections into a single fp16 GEMV. The weights may
@@ -905,7 +1021,10 @@ class GatedDeltaNet(Module):
                 self.o_proj.inner.bc,
                 self.ba_weight_t,
                 self.ba_bias,
-                self.dt_bias,
+                # the b/a linears behind the merged GEMV, for their runtime LoRA deltas
+                self.b_proj.inner.bc,
+                self.a_proj.inner.bc,
+                self.dt_bias_bc if self.dt_bias_bc is not None else self.dt_bias,
                 self.a_log,
                 self.num_k_heads,
                 nv,
@@ -941,6 +1060,85 @@ class GatedDeltaNet(Module):
                 mq = self.multi_qkvz
                 self.bc.set_qkvz_bundle(mq.ptrs_trellis, mq.ptrs_suh, mq.ptrs_svh, mq.meta, mq.K, bool(mq.mcg), bool(mq.mul1))
                 # fp32 outputs: the mgemm C argument carries the dtype and slice width only
+                self.prealloc_qkvz_carrier = g_tensor_cache.get(device, (mq.num_slices, 1, mq.width), torch.float, "qkvzc_1")
+
+        is_quantized_gdp = (
+            _bc_gdn_enable and device != torch.device("cpu") and not self.kda and
+            self.qkvz_proj is None and self.qkv_proj is None and self.ba_proj is None and
+            self.q_proj is not None and self.q_proj.quant_type == "exl3" and
+            self.k_proj is not None and self.k_proj.quant_type == "exl3" and
+            self.v_proj is not None and self.v_proj.quant_type == "exl3" and
+            self.z_proj is not None and self.z_proj.quant_type == "exl3" and
+            self.b_proj is not None and self.b_proj.quant_type == "fp16" and
+            self.a_proj is not None and self.a_proj.quant_type == "fp16" and
+            self.o_proj is not None and self.o_proj.quant_type == "exl3" and
+            self.q_proj.out_features == self.k_dim and
+            self.k_proj.out_features == self.k_dim * self.num_householder and
+            self.v_proj.out_features == self.v_dim * self.num_householder and
+            self.z_proj.out_features == self.v_dim and
+            self.o_proj.in_features == self.v_dim and
+            self.o_proj.out_features == self.hidden_size and
+            self.conv1d_weight_flat is not None and
+            self.conv1d_weight_flat.dtype == torch.bfloat16 and
+            (self.conv1d_bias is None or self.conv1d_bias.dtype == torch.bfloat16) and
+            self.dt_bias is not None and self.dt_bias.dtype in (torch.bfloat16, torch.float32)
+        )
+
+        if is_quantized_gdp:
+            nv, hv, P = self.num_v_heads, self.v_head_dim, self.num_householder
+            self.ba_weight_t = torch.empty(((P + 1) * nv, self.hidden_size), dtype = torch.half, device = device)
+            has_bias = (
+                self.b_proj.inner.get_bias_tensor() is not None or
+                self.a_proj.inner.get_bias_tensor() is not None
+            )
+            self.ba_bias = torch.empty(((P + 1) * nv,), dtype = torch.half, device = device) if has_bias else None
+            self.ba_weight_filled = False
+
+            self.bc = ext.BC_GatedDeltaNetSplit(
+                self.q_proj.inner.bc,
+                self.k_proj.inner.bc,
+                self.v_proj.inner.bc,
+                self.z_proj.inner.bc,
+                self.o_proj.inner.bc,
+                self.ba_weight_t,
+                self.ba_bias,
+                self.b_proj.inner.bc,
+                self.a_proj.inner.bc,
+                self.dt_bias_bc if self.dt_bias_bc is not None else self.dt_bias,
+                self.a_log,
+                self.num_k_heads,
+                nv,
+                self.k_head_dim,
+                hv,
+                P,
+                self.gate_lower_bound is not None,
+                float(self.gate_lower_bound or 0.0),
+                self.conv1d_weight_flat,
+                self.conv1d_bias,
+                self.norm.bc,
+                self.beta_scale,
+            )
+            self.bc_split = True
+
+            self.multi_qkvz = None
+            projs = [self.q_proj, self.k_proj, self.v_proj, self.z_proj]
+            if (
+                _qkv_slice_enable and
+                all(p.inner.bias is None for p in projs) and
+                len({p.inner.K for p in projs}) == 1 and
+                len({p.in_features for p in projs}) == 1
+            ):
+                try:
+                    self.multi_qkvz = SlicedMultiLinear(self.device, projs)
+                except (ValueError, AssertionError):
+                    self.multi_qkvz = None
+                if self.multi_qkvz is not None and not self.config.infer_params.use_mgemm(
+                    self.multi_qkvz.K, self.multi_qkvz.width, self.multi_qkvz.mul1, device,
+                ):
+                    self.multi_qkvz = None
+            if self.multi_qkvz is not None:
+                mq = self.multi_qkvz
+                self.bc.set_qkvz_bundle(mq.ptrs_trellis, mq.ptrs_suh, mq.ptrs_svh, mq.meta, mq.K, bool(mq.mcg), bool(mq.mul1))
                 self.prealloc_qkvz_carrier = g_tensor_cache.get(device, (mq.num_slices, 1, mq.width), torch.float, "qkvzc_1")
 
         is_quantized_kda = (
@@ -1010,9 +1208,14 @@ class GatedDeltaNet(Module):
             self.conv1d_weight = self.config.stc.get_tensor(self.key_conv1d_weight, self.device, optional = True, allow_bf16 = True, no_defer = True)
             self.conv1d_bias = self.config.stc.get_tensor(self.key_conv1d_bias, self.device, optional = True, allow_bf16 = True, no_defer = True)
             if self.conv1d_weight is None:
-                self.conv1d_q_weight = self.config.stc.get_tensor(self.key_conv1d_q_weight, self.device, optional = False, allow_bf16 = True, no_defer = True)
-                self.conv1d_k_weight = self.config.stc.get_tensor(self.key_conv1d_k_weight, self.device, optional = False, allow_bf16 = True, no_defer = True)
-                self.conv1d_v_weight = self.config.stc.get_tensor(self.key_conv1d_v_weight, self.device, optional = False, allow_bf16 = True, no_defer = True)
+                def _load_conv_part(k):
+                    t = self.config.stc.get_tensor(f"{k}.weight", self.device, optional = True, allow_bf16 = True, no_defer = True)
+                    if t is None:
+                        t = self.config.stc.get_tensor(k, self.device, optional = False, allow_bf16 = True, no_defer = True)
+                    return t.unsqueeze(1) if t.dim() == 2 else t
+                self.conv1d_q_weight = _load_conv_part(self.key_conv1d_q_weight)
+                self.conv1d_k_weight = _load_conv_part(self.key_conv1d_k_weight)
+                self.conv1d_v_weight = _load_conv_part(self.key_conv1d_v_weight)
         self.norm.load(device, **kwargs)
         self.load_local(device, **kwargs)
 
@@ -1032,6 +1235,8 @@ class GatedDeltaNet(Module):
         self.prealloc_qkvz_carrier = None
         self.a_log = None
         self.dt_bias = None
+        self.dt_bias_bc = None
+        self.dt_bias_bc_filled = False
         self.conv1d_weight = None
         self.conv1d_weight_flat = None
         self.conv1d_bias = None
@@ -1191,6 +1396,58 @@ class GatedDeltaNet(Module):
             self.bc.set_stage_key(bsz, seqlen, True, id(rsl))
 
 
+    def _bc_configure_slot_gdp(self, bsz: int, seqlen: int, history: bool, rsl = None):
+        device = self.device
+        P = self.num_householder
+        f = self.fdim_qkv
+        nv, hv = self.num_v_heads, self.v_head_dim
+        q_tmp           = g_tensor_cache.get(device, (bsz, seqlen, self.k_dim), torch.float, "sg_q")
+        k_tmp           = g_tensor_cache.get(device, (bsz, seqlen, self.k_dim * P), torch.float, "sg_k")
+        v_tmp           = g_tensor_cache.get(device, (bsz, seqlen, self.v_dim * P), torch.float, "sg_v")
+        qkv             = g_tensor_cache.get(device, (bsz, seqlen, f), torch.float, "s_qkv")
+        z               = g_tensor_cache.get(device, (bsz, seqlen, nv, hv), torch.float, "s_z")
+        ba              = g_tensor_cache.get(device, (bsz, seqlen, (P + 1) * nv), torch.float, "sg_ba")
+        conv_raw        = g_tensor_cache.get(device, (bsz, seqlen, f), torch.bfloat16, "sg_conv_raw")
+        if history:
+            conv_out, beta, g = rsl.staged_views(bsz, seqlen)
+        else:
+            beta        = g_tensor_cache.get(device, (bsz, seqlen * P, nv), torch.bfloat16, "sg_beta")
+            g           = g_tensor_cache.get(device, (bsz, seqlen * P, nv), torch.float, "sg_g")
+            conv_out    = g_tensor_cache.get(device, (bsz, seqlen * P, self.step_qkv_dim), torch.bfloat16, "sg_conv")
+        core_attn_exp   = g_tensor_cache.get(device, (bsz, seqlen * P, nv, hv), torch.bfloat16, "sg_cao_exp")
+        core_attn_out   = g_tensor_cache.get(device, (bsz, seqlen, nv, hv), torch.bfloat16, "s_cao")
+        core_attn_out_f = g_tensor_cache.get(device, (bsz, seqlen, nv * hv), torch.half, "s_caof")
+        q_xh = g_tensor_cache.get(device, (bsz, seqlen, self.hidden_size), torch.half, "sg_q_xh")
+        k_xh = g_tensor_cache.get(device, (bsz, seqlen, self.hidden_size), torch.half, "sg_k_xh")
+        v_xh = g_tensor_cache.get(device, (bsz, seqlen, self.hidden_size), torch.half, "sg_v_xh")
+        z_xh = g_tensor_cache.get(device, (bsz, seqlen, self.hidden_size), torch.half, "s_z_xh")
+        o_xh = g_tensor_cache.get(device, (bsz, seqlen, nv * hv), torch.half, "s_o_xh")
+        self.bc.configure_slot_gdp(
+            bsz, seqlen, history,
+            q_tmp, k_tmp, v_tmp, qkv, z, ba, beta, g, conv_raw, conv_out,
+            core_attn_exp, core_attn_out, core_attn_out_f,
+            q_xh, k_xh, v_xh, z_xh, o_xh,
+        )
+        if history:
+            self.bc.set_stage_key(bsz, seqlen, True, id(rsl))
+
+
+    def _lora_refresh(self):
+        # Runtime LoRA routing for this layer, recomputed only when an adapter was attached or
+        # detached (lora_epoch): the graphed decode path needs the qkv/q/k/v/z/b/a/o adapters handed
+        # to the C++ linears (lora_graphed syncs them) and, in KDA mode, none at all; the sliced
+        # qkv/z bundle carries no adapter
+        self._lora_epoch = lora_epoch.value
+        self._lora_qkvz = has_runtime_lora(self.qkv_proj, self.q_proj, self.k_proj, self.v_proj, self.z_proj)
+        self._lora_bc = (
+            lora_graphed(self.qkv_proj, self.q_proj, self.k_proj, self.v_proj,
+                         self.z_proj, self.b_proj, self.a_proj, self.o_proj)
+            if not self.kda else
+            not has_runtime_lora(self.qkv_proj, self.z_proj, self.b_proj, self.a_proj, self.o_proj,
+                                 self.f_a_proj, self.f_b_proj, self.g_a_proj, self.g_b_proj,
+                                 self.f_proj, self.g_proj)
+        )
+
     @override
     def forward(
         self,
@@ -1204,6 +1461,9 @@ class GatedDeltaNet(Module):
             if self.tp_reduce:
                 self.tp_collect(params["backend"], x, False)
             return to2(x, out_dtype, self.out_dtype)
+
+        if self._lora_epoch != lora_epoch.value:
+            self._lora_refresh()
 
         bsz, seqlen, _ = x.shape
         save_history = params.get("recurrent_history", False)
@@ -1226,7 +1486,6 @@ class GatedDeltaNet(Module):
         if self.conv1d_weight_flat is None:
             self.conv1d_weight_flat = self.conv1d_weight.squeeze(1).contiguous()
 
-        conv_token_major = False   # set where the conv reads the projection output in place
 
         # Previous state
         rsg = params.get("recurrent_states")
@@ -1256,7 +1515,10 @@ class GatedDeltaNet(Module):
             # Staging rows (and their record for the rewind) of this pass
             return rsl.staged_step_views(bsz, spec_step) if spec_step is not None else rsl.staged_views(bsz, seqlen)
 
-        # Deferred fill of the merged b/a projection (weights are materialized by now)
+        # Deferred fill of the bf16 dt_bias shadow and merged b/a projection (weights are materialized by now)
+        if self.dt_bias_bc is not None and not self.dt_bias_bc_filled:
+            self.dt_bias_bc.copy_(self.dt_bias)
+            self.dt_bias_bc_filled = True
         if self.bc_split and not self.ba_weight_filled and self.kda:
             self.dt_bias_bc.copy_(self.dt_bias)
             self.kda_b_t.copy_(self.b_proj.inner.get_weight_tensor().T)
@@ -1274,7 +1536,7 @@ class GatedDeltaNet(Module):
                 nv = self.num_v_heads
                 b_bias = self.b_proj.inner.get_bias_tensor()
                 a_bias = self.a_proj.inner.get_bias_tensor()
-                if b_bias is None: b_bias = torch.zeros(nv, dtype = torch.half, device = self.device)
+                if b_bias is None: b_bias = torch.zeros(nv * self.num_householder, dtype = torch.half, device = self.device)
                 if a_bias is None: a_bias = torch.zeros(nv, dtype = torch.half, device = self.device)
                 self.ba_bias.copy_(torch.cat([b_bias, a_bias]))
             self.ba_weight_filled = True
@@ -1283,25 +1545,100 @@ class GatedDeltaNet(Module):
         # (_BC_MAX_BSZ, _BC_MAX_QLEN) and over save_history (needed for MTP draft/verify). Runs
         # the entire layer in one call, replayed through an internal CUDA graph per (bsz, seqlen,
         # history) shape from the third invocation of that shape on
+        use_lora = params.get("use_lora", True)
         if (
             self.bc_split and save_state and
             recurrent_slots is not None and
-            1 <= bsz <= _BC_MAX_BSZ and 1 <= seqlen <= _BC_MAX_QLEN and
-            not spec_step
+            bsz >= 1 and seqlen >= 1 and _bc_slot_ok(bsz, seqlen) and
+            not spec_step and (self._lora_bc or not use_lora)
         ):
             stage_key = id(rsl) if save_history else 0
             if self.bc.needs_configure(bsz, seqlen, save_history, stage_key):
                 if self.kda:
                     self._bc_configure_slot_kda(bsz, seqlen, save_history, rsl)
+                elif self.q_proj is not None:
+                    self._bc_configure_slot_gdp(bsz, seqlen, save_history, rsl)
                 else:
                     self._bc_configure_slot(bsz, seqlen, save_history, rsl)
             if save_history:
                 stage(bsz, seqlen)   # records the pass shape for the rewind (step 0 shares the one-token slot's rows)
             y = torch.empty_like(x, dtype = self.out_dtype or torch.half)
-            self.bc.run_bszN(x, y, conv_state, recurrent_state, recurrent_slots, slots_scan, save_history, slots_scan_in)
+            self.bc.run_bszN(x, y, conv_state, recurrent_state, recurrent_slots, slots_scan, save_history, slots_scan_in, use_lora)
             if self.tp_reduce:
                 self.tp_collect(params["backend"], y)
             return to2(y, out_dtype, self.out_dtype)
+
+        # Torch path. Subdivide long prefill chunks into bounded row blocks carrying the conv and
+        # recurrent states across blocks so projection/conv/norm scratch stays flat above the
+        # sub-chunk size while keeping identical math (FLA scan already sub-chunks at 2048).
+        sub = _gdn_sub_chunk
+        if (
+            sub > 0 and bsz * seqlen > sub and seqlen > 1 and
+            not save_history and not spec_step and
+            "capture" not in params and "capture_sens" not in params
+        ):
+            sub_seq = max(1, sub // bsz)
+            if not save_state:
+                # Carry temporary per-call state across sub-chunks for stateless forwards / autosplit_measure
+                conv_state = torch.zeros(
+                    (bsz, self.fdim_qkv, self.conv1d_weight_flat.shape[-1]),
+                    dtype = torch.bfloat16,
+                    device = self.device,
+                )
+                recurrent_state = torch.zeros(
+                    (bsz, 1, self.num_v_heads, self.k_head_dim, self.v_head_dim),
+                    dtype = torch.float,
+                    device = self.device,
+                )
+                recurrent_slots = torch.arange(bsz, dtype = torch.int32, device = self.device)
+                slots_scan = recurrent_slots
+            out = None
+            for t0 in range(0, seqlen, sub_seq):
+                t1 = min(t0 + sub_seq, seqlen)
+                xs = x[:, t0:t1]
+                if not xs.is_contiguous():
+                    xs = xs.contiguous()
+                osub = self._forward_chunk(
+                    xs, params,
+                    conv_state, recurrent_state, recurrent_slots, slots_scan, None,
+                    True, False, False, None, stage,
+                )
+                if out is None:
+                    out = torch.empty((bsz, seqlen, osub.shape[-1]), dtype = osub.dtype, device = osub.device)
+                out[:, t0:t1].copy_(osub)
+                del osub
+            x = out
+        else:
+            x = self._forward_chunk(
+                x, params,
+                conv_state, recurrent_state, recurrent_slots, slots_scan, slots_scan_in,
+                save_state, save_history, scan_history, spec_step, stage,
+            )
+
+        # TP reduction
+        if self.tp_reduce:
+            self.tp_collect(params["backend"], x)
+
+        return to2(x, out_dtype, self.out_dtype)
+
+
+    def _forward_chunk(
+        self,
+        x: torch.Tensor,
+        params: dict,
+        conv_state,
+        recurrent_state,
+        recurrent_slots,
+        slots_scan,
+        slots_scan_in,
+        save_state: bool,
+        save_history: bool,
+        scan_history: bool,
+        spec_step,
+        stage,
+    ) -> torch.Tensor:
+        bsz, seqlen, _ = x.shape
+        conv_token_major = False
 
         # Torch path. A speculative pass writes its scan inputs (conv output, beta, g) into the
         # cache's staging buffers for the rewind's replay; the gates are produced there directly,
@@ -1327,7 +1664,7 @@ class GatedDeltaNet(Module):
 
             ext.gated_delta_net_fused_op(
                 qkvz, ba,
-                self.dt_bias,
+                self.dt_bias_bc if self.dt_bias_bc is not None else self.dt_bias,
                 self.a_log,
                 mixed_qkv, z, beta, g,
                 self.num_k_heads,
@@ -1337,6 +1674,33 @@ class GatedDeltaNet(Module):
                 self.beta_scale
             )
             del qkvz, ba
+        elif self.q_proj is not None:
+            P = self.num_householder
+            H = self.num_v_heads
+            qkv = torch.cat((
+                self.q_proj.forward(x, params, out_dtype = _proj_dtype),
+                self.k_proj.forward(x, params, out_dtype = _proj_dtype),
+                self.v_proj.forward(x, params, out_dtype = _proj_dtype),
+            ), dim = -1)
+            z = self.z_proj.forward(x, params).view(bsz, seqlen, H, self.v_head_dim)
+            b = self.b_proj.forward(x, params)
+            a = self.a_proj.forward(x, params)
+
+            if _conv_token_major and bsz * seqlen > 32:
+                mixed_qkv, conv_token_major = qkv, True
+            else:
+                mixed_qkv = qkv.transpose(1, 2).to(torch.bfloat16).contiguous()
+            del qkv
+
+            if not save_history and P > 1:
+                beta = torch.empty((bsz, seqlen * P, H), dtype = torch.bfloat16, device = self.device)
+                g = torch.empty((bsz, seqlen * P, H), dtype = torch.float, device = self.device)
+            ext.gdp_ba_gate_op(
+                b, a, self.dt_bias, self.a_log, beta, g,
+                P, float(self.beta_scale),
+                self.gate_lower_bound is not None, float(self.gate_lower_bound or 0.0),
+            )
+            del b, a
         elif self.kda:
             qkv = self.qkv_proj.forward(x, params, out_dtype = _proj_dtype)
             if _conv_token_major:
@@ -1347,8 +1711,11 @@ class GatedDeltaNet(Module):
 
             # Low-rank sigmoid output gate stands in for z (applied by the gated norm)
             # (z stays fp32: the gated norm takes a bf16 or fp32 gate, not fp16)
-            z = self.g_b_proj.forward(self.g_a_proj.forward(x, params, out_dtype = torch.half), params) \
-                .view(bsz, seqlen, self.num_v_heads, self.v_head_dim)
+            if self.kda_direct:
+                z = self.g_proj.forward(x, params).view(bsz, seqlen, self.num_v_heads, self.v_head_dim)
+            else:
+                z = self.g_b_proj.forward(self.g_a_proj.forward(x, params, out_dtype = torch.half), params) \
+                    .view(bsz, seqlen, self.num_v_heads, self.v_head_dim)
 
             # beta_scale multiplies after the sigmoid, as in the kernels and the reference (beta in [0, 2] for
             # negative eigenvalues)
@@ -1357,8 +1724,11 @@ class GatedDeltaNet(Module):
 
             # Per-k-channel log decay from the low-rank forget gate: "safe gate" form when a
             # lower bound is configured, else softplus (per the Kimi/GLM5.3 reference)
-            f = self.f_b_proj.forward(self.f_a_proj.forward(x, params, out_dtype = torch.half), params,
-                                      out_dtype = _gate_dtype)
+            if self.kda_direct:
+                f = self.f_proj.forward(x, params, out_dtype = _gate_dtype)
+            else:
+                f = self.f_b_proj.forward(self.f_a_proj.forward(x, params, out_dtype = torch.half), params,
+                                          out_dtype = _gate_dtype)
             # One fp32 (rows, v_heads, k_head_dim) tensor for the whole chain: F.softplus with the
             # threshold is the where/log1p/exp expression in one kernel, and the decay scaling is
             # in place. The op-by-op form held five of these (2.5 GB per 16k rows on GLM-5.3)
@@ -1380,7 +1750,10 @@ class GatedDeltaNet(Module):
             beta = beta.copy_(beta_k) if save_history else beta_k
             del beta_k
         else:
-            if getattr(self, "multi_qkvz", None) is not None and bsz * seqlen <= 32:
+            if (
+                getattr(self, "multi_qkvz", None) is not None and bsz * seqlen <= 32 and
+                not (self._lora_qkvz and params.get("use_lora", True))
+            ):
                 qkv, z = self.project_qkvz_sliced(x, bsz, seqlen)
             else:
                 qkv = self.qkv_proj.forward(x, params, out_dtype = _proj_dtype)
@@ -1397,7 +1770,7 @@ class GatedDeltaNet(Module):
 
             ext.gated_delta_net_fused_op_2(
                 b, a,
-                self.dt_bias,
+                self.dt_bias_bc if self.dt_bias_bc is not None else self.dt_bias,
                 self.a_log,
                 beta, g,
                 self.beta_scale
@@ -1415,7 +1788,33 @@ class GatedDeltaNet(Module):
             token_major = conv_token_major,
             incremental = bool(spec_step),
         )
-        if save_history:
+        qkv_tuple = None
+        if self.num_householder > 1:
+            P = self.num_householder
+            T_exp = seqlen * P
+            if not save_history and T_exp >= self.num_v_heads and not self.kda:
+                # Chunked FLA prefill path: expand directly into contiguous (q, k, v) tensors,
+                # avoiding the packed mixed_qkv cat + split round-trip
+                q_exp = torch.empty((bsz, T_exp, self.num_k_heads, self.k_head_dim), dtype = torch.bfloat16, device = self.device)
+                k_exp = torch.empty((bsz, T_exp, self.num_k_heads, self.k_head_dim), dtype = torch.bfloat16, device = self.device)
+                v_exp = torch.empty((bsz, T_exp, self.num_v_heads, self.v_head_dim), dtype = torch.bfloat16, device = self.device)
+                ext.gdp_expand_qkv(
+                    mixed_qkv, q_exp, k_exp, v_exp,
+                    self.num_k_heads, self.num_v_heads, self.k_head_dim, self.v_head_dim, P,
+                )
+                del mixed_qkv
+                mixed_qkv = None
+                qkv_tuple = (q_exp, k_exp, v_exp)
+            else:
+                conv_exp = staged_conv if save_history else torch.empty(
+                    (bsz, T_exp, self.step_qkv_dim), dtype = torch.bfloat16, device = self.device,
+                )
+                ext.gdp_expand_conv(
+                    mixed_qkv, conv_exp,
+                    self.num_k_heads, self.num_v_heads, self.k_head_dim, self.v_head_dim, P,
+                )
+                mixed_qkv = conv_exp
+        elif save_history:
             mixed_qkv = staged_conv.copy_(mixed_qkv)
 
         # Delta rule
@@ -1436,22 +1835,21 @@ class GatedDeltaNet(Module):
             v_head_dim = self.v_head_dim,
             params = params,
             channelwise_g = self.kda,
+            qkv_tuple = qkv_tuple,
         )
-        del mixed_qkv, beta, g
+        del mixed_qkv, qkv_tuple, beta, g
+        if self.num_householder > 1:
+            core_attn_out = core_attn_out[:, self.num_householder - 1 :: self.num_householder].contiguous()
 
-        # Norm
+        # Norm (gated_rms_norm accepts bf16 or fp32 gate directly)
+        if z.dtype not in (torch.bfloat16, torch.float):
+            z = z.to(torch.bfloat16).contiguous()
         core_attn_out = self.norm.forward(core_attn_out, params, gate = z)
         core_attn_out = core_attn_out.view(bsz, seqlen, self.num_v_heads * self.v_head_dim)
         del z
 
         # Output projection
-        x = self.o_proj.forward(core_attn_out, params)
-
-        # TP reduction
-        if self.tp_reduce:
-            self.tp_collect(params["backend"], x)
-
-        return to2(x, out_dtype, self.out_dtype)
+        return self.o_proj.forward(core_attn_out, params)
 
 
     @override
@@ -1469,13 +1867,18 @@ class GatedDeltaNet(Module):
 
 
     def make_tp_allocation(self, options: dict) -> list[TPAllocation]:
-        assert self.qkv_proj is not None
+        assert self.qkv_proj is not None or self.q_proj is not None
         assert self.b_proj is not None
+        assert not self.kda_direct, "Tensor parallelism does not split direct KDA gates yet"
         # Head-split projections. KDA has no z/a projections; its low-rank gate pairs split on
         # the expanding side (f_b/g_b) while the contracting side (f_a/g_a) is replicated
         if self.kda:
             split_projs = [self.qkv_proj, self.b_proj, self.f_b_proj, self.g_b_proj, self.o_proj]
             storage_dev = self.f_a_proj.storage_size() + self.g_a_proj.storage_size()
+        elif self.q_proj is not None:
+            assert self.z_proj is not None and self.a_proj is not None
+            split_projs = [self.q_proj, self.k_proj, self.v_proj, self.z_proj, self.b_proj, self.a_proj, self.o_proj]
+            storage_dev = 0
         else:
             assert self.z_proj is not None
             assert self.a_proj is not None
@@ -1539,6 +1942,9 @@ class GatedDeltaNet(Module):
                 "rms_norm_eps": self.rms_norm_eps,
                 "conv_kernel_size": self.conv_kernel_size,
                 "beta_scale": self.beta_scale,
+                "num_householder": self.num_householder,
+                "norm_gate_first": self.norm_gate_first,
+                "norm_groups": self.norm_groups,
                 "out_dtype": self.out_dtype,
                 # KDA mode is keyed on key_f_a; the projections themselves arrive prebuilt
                 "key_f_a": self.key_f_a,
@@ -1552,6 +1958,9 @@ class GatedDeltaNet(Module):
             "num_kv_group": self.num_v_heads // self.num_k_heads,
             **{name: _export(getattr(self, name, None)) for name in (
                 "qkv_proj",
+                "q_proj",
+                "k_proj",
+                "v_proj",
                 "z_proj",
                 "b_proj",
                 "a_proj",
@@ -1580,20 +1989,24 @@ class GatedDeltaNet(Module):
         v_head_dim = exported["kwargs"]["v_head_dim"]
         G = exported["num_kv_group"]
         global_num_k_heads = exported["num_k_heads"]
-        global_num_v_heads = exported["num_v_heads"]
         device = local_context["device"]
         first, last, unit = plan[key]
         assert unit == "K-heads"
         num_k_heads = last - first
         num_v_heads = (last - first) * G
 
+        P = exported["kwargs"].get("num_householder", 1)
         q_split = (True, first * k_head_dim, last * k_head_dim) \
             if num_k_heads else None
-        k_split = (True, (global_num_k_heads + first) * k_head_dim, (global_num_k_heads + last) * k_head_dim) \
+        k_split = (True, (global_num_k_heads + first * P) * k_head_dim, (global_num_k_heads + last * P) * k_head_dim) \
+            if num_k_heads else None
+        k_proj_split = (True, first * P * k_head_dim, last * P * k_head_dim) \
             if num_k_heads else None
         # V rows follow the q and k rows, which are k_head_dim wide
-        v_base = global_num_k_heads * 2 * k_head_dim
-        v_split = (True, v_base + first * G * v_head_dim, v_base + last * G * v_head_dim) \
+        v_base = global_num_k_heads * (1 + P) * k_head_dim
+        v_split = (True, v_base + first * G * P * v_head_dim, v_base + last * G * P * v_head_dim) \
+            if num_k_heads else None
+        v_proj_split = (True, first * G * P * v_head_dim, last * G * P * v_head_dim) \
             if num_k_heads else None
         z_split = (True, first * v_head_dim * G, last * v_head_dim * G) \
             if num_k_heads else None
@@ -1601,7 +2014,7 @@ class GatedDeltaNet(Module):
             if num_k_heads else None
         a_split = (True, first * G, last * G) \
             if num_k_heads else None
-        b_split = (True, first * G, last * G) \
+        b_split = (True, first * G * P, last * G * P) \
             if num_k_heads else None
         # KDA: f_b/g_b expand a head_dim-wide latent to the per-channel k/v widths (column split
         # by head range), f_a/g_a are replicated, and dt_bias is per k-channel, not per head
@@ -1611,6 +2024,7 @@ class GatedDeltaNet(Module):
         gb_split = (True, first * v_head_dim * G, last * v_head_dim * G) \
             if num_k_heads else None
         dt_split = fb_split if kda else a_split
+        norm_groups = exported["kwargs"].get("norm_groups", 1)
 
         def _import(name):
             nonlocal exported, plan
@@ -1627,19 +2041,36 @@ class GatedDeltaNet(Module):
             return exported[name]["cls"].tp_import_split_3(local_context, exported[name], plan, split_0, split_1, split_2) \
                 if split_0 and exported.get(name) else None
 
+        if norm_groups > 1 and num_k_heads:
+            norm = _import_split("norm", (first * G * v_head_dim, last * G * v_head_dim))
+            norm.groups = num_v_heads
+            norm.bc = ext.BC_GatedRMSNorm(
+                norm.weight, norm.rms_norm_eps, norm.constant_bias,
+                norm.groups, norm.gate_first, 1 if norm.gate_activation == "sigmoid" else 0,
+            )
+        else:
+            norm = _import("norm")
+
+        kw = dict(exported["kwargs"])
+        if norm_groups > 1:
+            kw["norm_groups"] = num_v_heads
+
         module = GatedDeltaNet(
             config = None,
-            **exported["kwargs"],
+            **kw,
             num_k_heads = num_k_heads,
             num_v_heads = num_v_heads,
             conv1d_weight = _import_split_3("conv1d_weight", q_split, k_split, v_split),
             conv1d_bias = _import_split_3("conv1d_bias", q_split, k_split, v_split),
             qkv_proj = _import_split_3("qkv_proj", q_split, k_split, v_split),
+            q_proj = _import_split("q_proj", q_split),
+            k_proj = _import_split("k_proj", k_proj_split),
+            v_proj = _import_split("v_proj", v_proj_split),
             z_proj = _import_split("z_proj", z_split),
             o_proj = _import_split("o_proj", o_split),
             b_proj = _import_split("b_proj", b_split),
             a_proj = _import_split("a_proj", a_split),
-            norm = _import("norm"),
+            norm = norm,
             a_log = _import_split("a_log", a_split),
             dt_bias = _import_split("dt_bias", dt_split),
             f_a_proj = _import("f_a_proj") if num_k_heads else None,

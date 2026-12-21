@@ -32,6 +32,7 @@ py::class_<BC_Attention, std::shared_ptr<BC_Attention>>(m, "BC_Attention").def
         bool,
         std::shared_ptr<BC_LinearEXL3>,
         c10::optional<at::Tensor>,
+        std::shared_ptr<BC_LinearFP16>,
         c10::optional<at::Tensor>,
         c10::optional<at::Tensor>,
         c10::optional<at::Tensor>,
@@ -91,6 +92,7 @@ py::class_<BC_Attention, std::shared_ptr<BC_Attention>>(m, "BC_Attention").def
     py::arg("gate_softplus"),
     py::arg("g_proj"),
     py::arg("g_weight"),
+    py::arg("g_proj_fp16"),
     py::arg("qg_ptrs_trellis"),
     py::arg("qg_ptrs_suh"),
     py::arg("qg_ptrs_svh"),
@@ -141,6 +143,33 @@ py::class_<BC_Attention, std::shared_ptr<BC_Attention>>(m, "BC_Attention").def
     py::arg("raw_plane"),
     py::arg("pool_plane")
 )
+.def("set_dsa", &BC_Attention::set_dsa,
+    py::arg("q_in_norm_w"),
+    py::arg("q_in_norm_b"),
+    py::arg("wq_b_w"),
+    py::arg("wk_w"),
+    py::arg("k_norm_w"),
+    py::arg("k_norm_b"),
+    py::arg("weights_w"),
+    py::arg("norm_eps"),
+    py::arg("n_heads"),
+    py::arg("head_dim"),
+    py::arg("topk"),
+    py::arg("pool_plane")
+)
+.def("set_hot", &BC_Attention::set_hot,
+    py::arg("hot_k"),
+    py::arg("hot_v"),
+    py::arg("hot_k_scales"),
+    py::arg("hot_v_scales"),
+    py::arg("slot_of"),
+    py::arg("owner"),
+    py::arg("stamp"),
+    py::arg("claim"),
+    py::arg("state"),
+    py::arg("misses"),
+    py::arg("vbt")
+)
 .def("configure_slot", &BC_Attention::configure_slot,
     py::arg("bsz"),
     py::arg("q_len"),
@@ -183,6 +212,80 @@ py::class_<BC_Attention, std::shared_ptr<BC_Attention>>(m, "BC_Attention").def
     py::arg("fewq_gy") = 0,
     py::arg("qsa_splits") = 0,
     py::arg("qsa_split_len") = 0,
-    py::arg("qsa_programs") = 0
+    py::arg("qsa_programs") = 0,
+    py::arg("dsa_arr") = c10::nullopt,
+    py::arg("dsa_qin") = c10::nullopt,
+    py::arg("dsa_knorm") = c10::nullopt,
+    py::arg("k_dsa_q_norm") = nullptr,
+    py::arg("k_dsa_k_norm") = nullptr
 )
-.def("run", &BC_Attention::run);
+.def("configure_slot_hot", &BC_Attention::configure_slot_hot,
+    py::arg("bsz"),
+    py::arg("q_len"),
+    py::arg("regime"),
+    py::arg("k_claim"),
+    py::arg("k_fill"),
+    py::arg("k_map"),
+    py::arg("gx"),
+    py::arg("gy"),
+    py::arg("fill_programs")
+)
+.def("set_head_clip", &BC_Attention::set_head_clip,
+    py::arg("q_scale"),
+    py::arg("q_threshold"),
+    py::arg("q_log_alpha"),
+    py::arg("q_log_floor"),
+    py::arg("k_scale"),
+    py::arg("k_threshold"),
+    py::arg("k_log_alpha"),
+    py::arg("k_log_floor")
+)
+.def("set_kv_conv", &BC_Attention::set_kv_conv,
+    py::arg("k_weight"),
+    py::arg("v_weight"),
+    py::arg("k_dyn"),
+    py::arg("v_dyn"),
+    py::arg("k_offset"),
+    py::arg("v_offset"),
+    py::arg("groups")
+)
+.def("set_query_terms", &BC_Attention::set_query_terms,
+    py::arg("rel_proj"),
+    py::arg("rel_scale"),
+    py::arg("rel_bank"),
+    py::arg("rel_threshold"),
+    py::arg("rel_log_alpha"),
+    py::arg("rel_log_floor"),
+    py::arg("sink_weight"),
+    py::arg("sink_bias")
+)
+.def("configure_slot_extras", &BC_Attention::configure_slot_extras,
+    py::arg("bsz"),
+    py::arg("q_len"),
+    py::arg("regime"),
+    py::arg("kvc") = c10::nullopt,
+    py::arg("dyn") = c10::nullopt,
+    py::arg("rel_st") = c10::nullopt,
+    py::arg("rel") = c10::nullopt,
+    py::arg("qsinks") = c10::nullopt
+)
+.def("run", &BC_Attention::run,
+    py::arg("bsz"),
+    py::arg("q_len"),
+    py::arg("x"),
+    py::arg("y"),
+    py::arg("cache_seqlens"),
+    py::arg("block_table"),
+    py::arg("position"),
+    py::arg("positions"),
+    py::arg("position_ids"),
+    py::arg("inv_freq_override"),
+    py::arg("regime"),
+    py::arg("t_total"),
+    py::arg("xk") = c10::nullopt,
+    py::arg("xv") = c10::nullopt,
+    py::arg("conv_state") = c10::nullopt,
+    py::arg("conv_slots") = c10::nullopt,
+    py::arg("clip_positions") = c10::nullopt,
+    py::arg("use_lora") = true
+);

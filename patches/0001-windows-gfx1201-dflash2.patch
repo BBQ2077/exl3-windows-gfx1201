@@ -1,0 +1,1436 @@
+diff --git a/doc/env_vars.md b/doc/env_vars.md
+index 7f4f27eda0505d9c5d51316bce6d876c0648dbfc..649806a0ea2e9a3975b33ad07c2630b62dfcd108 100644
+--- a/doc/env_vars.md
++++ b/doc/env_vars.md
+@@ -48,6 +48,34 @@ span-heads head norms, non-EXL3 projections, compander-enabled quant cache, ...)
+ the regular dispatch path by design. Unexpected errors while building the path are raised, not
+ swallowed. Set to `0` to disable the path entirely.
+ 
++### `EXL3_DEC_GROUP` (default: `0`)
++
++Split-decode attention, graph-captured and eager: a program takes up to 32 of a kv head's
++(query position, GQA head) rows (`decode_row_layout`), so a verify step with more rows than that
++(q_len 8 with a group of 6 is 48) still reads and dequantizes each K/V tile in two programs. `1`
++raises the cap to 128 rows: one program per kv head while q_len x group <= 128 (every q_len up to
++16 for a group of 6 or 8; larger groups still split), and, unless
++`EXL3_DEC_SPLIT_MULT` is set, aims for 8 (single-token) or 4 (multi-token) programs per CU
++instead of 2. Tuned on gfx1201.
++
++### `EXL3_DEC_SPLIT_MULT` (default: unset)
++
++Programs per CU (a float) the split-decode split count aims for.
++
++### `EXL3_DEC_WARPS`, `EXL3_DEC_STAGES`, `EXL3_DEC_BLOCK_N` (default: unset)
++
++Override the split-decode kernel's warps, pipeline stages and kv tile (powers of two; stages
++non-negative) over the per-backend / per-architecture defaults (`attn_decode_config` in
++`exllamav3/util/backend.py`). Each applies on its own, in the eager launch and the
++graph-captured build alike; explicit arguments to `paged_attn_triton_decode` still win. A set
++`EXL3_DEC_BLOCK_N` replaces the shared-memory ladder with that one tile.
++
++### `EXL3_DEC_Q4W` (default: `0`)
++
++Word-sliced split-decode kernel for 4-bit K and V caches (head_dim a power of two, at least 128):
++each tile's packed words are loaded once and the dots split into 8 per-nibble partial dots,
++instead of unpacking through an LDS shuffle. 1.2-1.3x the packed kernel on gfx1201 at q_len 4-8.
++
+ ### `EXL3_BC_ATTN_TRACE` (default: `0`)
+ 
+ Print one line per attention module/cache-layer pair when the graph-captured decode path is
+@@ -144,6 +172,13 @@ Gated-delta-net (Qwen3-Next/3.5, KDA in GLM-5.3/Kimi Linear) counterpart of `EXL
+ the decode step of a linear-attention layer runs as one graph-captured C++ call. Set to `0` to
+ force the torch path, for A/B testing.
+ 
++### `EXL3_BC_MLP_MAX_ROWS` (default: `32`)
++
++Most rows (bsz x q_len) the graphed dense GatedMLP path (`BC_GatedMLP`) takes; larger inputs run
++the eager path. The limit is 32 (`MAX_BSZN`, which also sizes the shared static scratch), so a
++batched speculative verify up to 4 x 8 rows stays graphed; `8` matches upstream's ROCm limit
++(`DECODE_MAX_BSZ`). Read at import.
++
+ ### `EXL3_GDN_SUB_CHUNK` (default: `2048`)
+ 
+ Prefill of a gated-delta-net / KDA layer runs the fla chunked scan over consecutive sub-ranges
+diff --git a/exllamav3/architecture/dflash2.py b/exllamav3/architecture/dflash2.py
+index 4b61322dd50b44a26fc6ef0de244642dadcc46f5..b0e215fa425ef5c701b4387400e90460cc5ca36a 100644
+--- a/exllamav3/architecture/dflash2.py
++++ b/exllamav3/architecture/dflash2.py
+@@ -2,6 +2,7 @@ from __future__ import annotations
+ from typing_extensions import override
+ import torch
+ import weakref
++import os
+ 
+ from ..cache import Cache
+ from ..model.config import no_default
+@@ -35,6 +36,35 @@ from ..util.device_copy import to_device
+ #     (per-position output marginal equals the target distribution).
+ 
+ 
++def resolve_df2_hc_tap(config, target):
++    """Return the verifier tap for gated residual streams, never for ordinary/looped blocks."""
++    from ..modules.hyperconnections import GatedResidual
++    if not any(isinstance(getattr(m, "attn_hc", None), GatedResidual)
++               for m in (getattr(target, "modules", None) or ())):
++        return None
++    cfg = getattr(config, "config_dict", {}) or {}
++    nested = cfg.get("dflash_config") or {}
++    aliases = {"hc_mean": "hc_mean", "layer_input": "hc_mean", "attn_mix": "hc_mix",
++               "hc_mix": "hc_mix", "attn_input": "hc_mix", "block_input": "hc_mix"}
++    override = os.environ.get("EXL3_DFLASH2_TAP", "auto").strip().lower()
++    values = [str(d[k]).strip().lower() for d in (cfg, nested)
++              for k in ("aux_hidden_state", "feature_tap_mode") if d.get(k)]
++    if override != "auto":
++        values = [override]
++    modes = {aliases.get(v) for v in values if v != "auto"}
++    if None in modes or len(modes) > 1:
++        raise ValueError(f"DFlash2: ambiguous or unknown feature tap {values}; select hc_mean or hc_mix")
++    if modes:
++        return modes.pop()
++    # Original Flash-Next checkpoints predate the feature field. Other GatedResidual
++    # targets retain 1.7.5's successor mix when the checkpoint supplies no hint.
++    tc = target.config
++    if (getattr(tc, "arch_string", None) == "Qwen4ExpForConditionalGeneration"
++            and tc.hidden_size == 2560 and tc.num_hidden_layers == 48):
++        return "hc_mean"
++    return "hc_mix"
++
++
+ class DFlash2Config(DFlashConfig):
+ 
+     arch_string = "DFlash2DraftModel"
+@@ -301,6 +331,10 @@ class DFlash2Model(Model):
+         elif any(not 0 <= layer_id < target.config.num_hidden_layers
+                  for layer_id in self.config.target_layer_ids):
+             raise ValueError("DFlash2 target_layer_ids contains a layer outside the target model")
++        if not visits:
++            tap = resolve_df2_hc_tap(self.config, target)
++            if tap is not None:
++                verifier["df2_hc_tap"] = tap
+         return verifier, embed_modules
+ 
+ 
+@@ -315,6 +349,7 @@ class DFlash2Model(Model):
+         # target never keeps the previous one's taps or embedding modules
+         verifier, embed_modules = self._resolve_target(target)
+         self.draft_verifier_params.pop("export_state_norm_keys", None)
++        self.draft_verifier_params.pop("df2_hc_tap", None)
+         self.draft_verifier_params.update(verifier)
+         self.input_layer.embed_modules = embed_modules
+         self.attached_model = weakref.ref(target)
+diff --git a/exllamav3/exllamav3_ext/avx2_target.h b/exllamav3/exllamav3_ext/avx2_target.h
+index 6b30610c06893c2ff000909c90b3474c90dc1829..f905ddd878f16ed43a109aef967576b21188c57e 100644
+--- a/exllamav3/exllamav3_ext/avx2_target.h
++++ b/exllamav3/exllamav3_ext/avx2_target.h
+@@ -14,6 +14,13 @@ bool is_f16c_supported();
+     #define AVX2_TARGET_OPTIONAL __attribute__((target_clones("avx2","default")))
+     #define AVX_TARGET __attribute__((target("avx")))
+     #define AVX_F16C_TARGET __attribute__((target("avx,f16c")))
++#elif defined(__clang__) && (defined(_M_X64) || defined(_M_IX86))
++    // clang-cl: per-function targets as on Linux (no target_clones on COFF)
++    #define AVX2_TARGET __attribute__((target("avx2")))
++    #define AVX2_F16C_TARGET __attribute__((target("avx2,f16c")))
++    #define AVX2_TARGET_OPTIONAL
++    #define AVX_TARGET __attribute__((target("avx")))
++    #define AVX_F16C_TARGET __attribute__((target("avx,f16c")))
+ #else
+     #define AVX2_TARGET
+     #define AVX2_F16C_TARGET
+diff --git a/exllamav3/exllamav3_ext/avx512_target.h b/exllamav3/exllamav3_ext/avx512_target.h
+index 887cb521fab5ff89bfff67c3926da2a7cf8706bc..57fed4efc98c96e1a80b913c25cbf84aac20d8dd 100644
+--- a/exllamav3/exllamav3_ext/avx512_target.h
++++ b/exllamav3/exllamav3_ext/avx512_target.h
+@@ -9,6 +9,10 @@ bool is_avx512_supported();
+ #if defined(__linux__) && (defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86))  // EXL3_AARCH64_STUB
+     #define AVX512_TARGET __attribute__((target("avx512f,avx512bw")))
+     #define AVX512_TARGET_OPTIONAL __attribute__((target_clones("avx512f,avx512bw","default")))
++#elif defined(__clang__) && (defined(_M_X64) || defined(_M_IX86))
++    // clang-cl: per-function targets as on Linux (no target_clones on COFF)
++    #define AVX512_TARGET __attribute__((target("avx512f,avx512bw")))
++    #define AVX512_TARGET_OPTIONAL
+ #else
+     #define AVX512_TARGET
+     #define AVX512_TARGET_OPTIONAL
+diff --git a/exllamav3/exllamav3_ext/libtorch/mlp.cpp b/exllamav3/exllamav3_ext/libtorch/mlp.cpp
+index a049618e8917aee7df4a137f2e92c20f73b471f4..06c2ff70c2d6eac3f1b704f3f2086ec0580d95fd 100644
+--- a/exllamav3/exllamav3_ext/libtorch/mlp.cpp
++++ b/exllamav3/exllamav3_ext/libtorch/mlp.cpp
+@@ -105,15 +105,17 @@ void BC_GatedMLP::run_bszN
+ {
+     int num_tokens = (int) x.numel() / (int) x.size(-1);
+     TORCH_CHECK(num_tokens >= 1 && num_tokens <= MAX_BSZN, "run_bszN: bsz out of supported range");
++    TORCH_CHECK(d.scalar_type() == at::kHalf || d.scalar_type() == at::kFloat, "run_bszN: output dtype must be fp16 or fp32");
++    int dtypeidx = d.scalar_type() == at::kHalf ? 0 : 1;
+     int graphidx = num_tokens - 1;
+ 
+     c10::cuda::CUDAGuard device_guard(x.device());
+     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+ 
+     const bool active_lora = use_lora && any_lora();
+-    if (active_lora && !graph_bszN_lora[graphidx])
+-        graph_bszN_lora[graphidx] = std::make_unique<Graph>();
+-    Graph& g = active_lora ? *graph_bszN_lora[graphidx] : graph_bszN[graphidx];
++    if (active_lora && !graph_bszN_lora[dtypeidx][graphidx])
++        graph_bszN_lora[dtypeidx][graphidx] = std::make_unique<Graph>();
++    Graph& g = active_lora ? *graph_bszN_lora[dtypeidx][graphidx] : graph_bszN[dtypeidx][graphidx];
+     // A runtime LoRA attached or detached since capture changes the adapted graph's node list
+     if (active_lora) g.refresh();
+ 
+diff --git a/exllamav3/exllamav3_ext/libtorch/mlp.h b/exllamav3/exllamav3_ext/libtorch/mlp.h
+index d4796fc37e03e6be25c2b37f1c88f4c99a95edf2..a22bf30fb87b4fa008e2dcc57ad94d9ccb71250b 100644
+--- a/exllamav3/exllamav3_ext/libtorch/mlp.h
++++ b/exllamav3/exllamav3_ext/libtorch/mlp.h
+@@ -10,7 +10,7 @@ namespace py = pybind11;
+ #include "../graph.cuh"
+ 
+ // Rows the statics of the one-call decode paths are sized for, on every backend. Must match MAX_BSZN in
+-// modules/mlp.py. Which batches take those paths is DECODE_MAX_BSZ (util/backend.py)
++// modules/mlp.py. MoE paths gate on DECODE_MAX_BSZ (util/backend.py); dense GatedMLP gates on EXL3_BC_MLP_MAX_ROWS.
+ #define MAX_BSZN 32
+ 
+ // Gate and up projections run as one fused MGEMM when the pointer tables are given, otherwise
+@@ -40,10 +40,10 @@ struct BC_GatedMLP
+     std::shared_ptr<BC_LinearEXL3> down;
+     float act_limit;
+ 
+-    // graph_bszN[num_tokens - 1] covers num_tokens 1..MAX_BSZN (LoRA off / none attached);
++    // graph_bszN[dtypeidx][num_tokens - 1] covers fp16 (0) / fp32 (1) output for num_tokens 1..MAX_BSZN;
+     // graph_bszN_lora holds the adapted graphs lazily so toggling use_lora never invalidates either
+-    Graph graph_bszN[MAX_BSZN];
+-    std::unique_ptr<Graph> graph_bszN_lora[MAX_BSZN];
++    Graph graph_bszN[2][MAX_BSZN];
++    std::unique_ptr<Graph> graph_bszN_lora[2][MAX_BSZN];
+ 
+     bool any_lora() const
+     {
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_gemm.cu b/exllamav3/exllamav3_ext/quant/exl3_gemm.cu
+index 3d05d9e90d49e5eb8423a2b906dbc0b0931adcb9..9079d85da71597fd5c33b231ad77d378e234e86a 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_gemm.cu
++++ b/exllamav3/exllamav3_ext/quant/exl3_gemm.cu
+@@ -231,9 +231,9 @@ int exl3_gemm_gr
+     }
+ 
+ #if defined(USE_ROCM)
+-    // RDNA: m = 1..8 take the multi-row fdot2 GEMV (rocm/quant/exl3_gemv_multirow_rdna.cu), in and out of graph
++    // RDNA: m = 1..8 take fdot2, gfx12 WMMA can take m = 2..32 (rocm/quant/exl3_gemv_multirow_rdna.cu), in and out of graph
+     // capture, ahead of every other path. Half-integer rates go as the pseudo width EXL3_HALF_BITS(K)
+-    if (force_shape_idx <= 0 && force_num_sms <= 0 && size_m >= 1 && size_m <= 8
++    if (force_shape_idx <= 0 && force_num_sms <= 0 && size_m >= 1 && size_m <= exl3_gemv_max_m()
+         && (!half_k || exl3_rocm_half_gemv_enabled()))
+     {
+         if (exl3_gemv_multirow_try_launch
+@@ -735,8 +735,8 @@ int exl3_mgemm_gr
+ 
+ #if defined(USE_ROCM)
+     // RDNA: the plain-launch multi-matrix GEMVs (rocm/quant/exl3_gemv_multirow_rdna.cu, exl3_mgemv_rdna.cu)
+-    // take m = 1..8 ahead of the cooperative kernel, including sliced mode (Attention QKV, GDN QKVZ).
+-    if (size_m >= 1 && size_m <= 8 && force_shape_idx <= 0 && force_num_sms <= 0
++    // take m = 1..8 (gfx12 WMMA up to 32) ahead of the cooperative kernel, including sliced mode (Attention QKV, GDN QKVZ).
++    if (size_m >= 1 && size_m <= exl3_gemv_max_m() && force_shape_idx <= 0 && force_num_sms <= 0
+         && (!half_k || exl3_rocm_half_gemv_enabled()))
+     {
+         if (exl3_mgemv_multirow_try_launch
+diff --git a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu
+index 1caf94f63bd2262f3945def0cda29772596c662d..9fa5412a23425e1f62913f1ddc33d0f302ae051f 100644
+--- a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu
++++ b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu
+@@ -68,13 +68,15 @@
+ 
+ #include <cstdlib>
+ #include <mutex>
++#include <atomic>
++#include <cstring>
+ 
+ int exl3_gemv_max_m()
+ {
+     const char* env = std::getenv("EXL3_GEMV_MAX_M");
+-    if (!env) return 8;
++    if (!env) return 32;
+     int v = atoi(env);
+-    return v < 1 ? 1 : (v > 8 ? 8 : v);
++    return v < 1 ? 1 : (v > 32 ? 32 : v);
+ }
+ 
+ // m == 1 goes through this structure too, with a row tile of 1 -- rows read
+@@ -341,10 +343,12 @@ __device__ __forceinline__ void exl3_gemv_fused_epilogue_mr
+ {
+     if (lane < 16)
+     {
++        // Predicated rather than an early break: the break form stops the full unroll at M = 32, which
++        // leaves acc dynamically indexed (in scratch)
+         #pragma unroll
+         for (int r = 0; r < M; ++r)
+         {
+-            if (r >= rows_valid) break;
++            if (r >= rows_valid) continue;
+             const int64_t out_idx = row_off + (int64_t) r * ldc + tile_n * 16 + lane;
+             if constexpr (c_fp32)
+                 ((float*) Cb)[out_idx] = acc[r];
+@@ -441,10 +445,12 @@ __device__ __forceinline__ void exl3_gemv_fused_epilogue_mr_conv1d
+ {
+     if (lane < 16)
+     {
++        // Predicated rather than an early break: the break form stops the full unroll at M = 32, which
++        // leaves acc dynamically indexed (in scratch)
+         #pragma unroll
+         for (int r = 0; r < M; ++r)
+         {
+-            if (r >= rows_valid) break;
++            if (r >= rows_valid) continue;
+             const int64_t out_idx = row_off + (int64_t) r * ldc + tile_n * 16 + lane;
+             ((float*) Cb)[out_idx] = acc[r];
+         }
+@@ -957,6 +963,347 @@ void exl3_gemv_mr_dot_single
+     );
+ }
+ 
++// =============================================================================
++// Kernel 2w: the m <= 32 GEMV on gfx12 WMMA (EXL3_GEMV_WMMA=1)
++// =============================================================================
++
++typedef _Float16 exl3_h8 __attribute__((ext_vector_type(8)));
++typedef float exl3_f8 __attribute__((ext_vector_type(8)));
++
++static inline int exl3_gemv_wmma_m(int rows)
++{
++    return rows <= 8 ? 8 : (rows <= 16 ? 16 : 32);
++}
++
++static inline size_t exl3_gemv_wmma_smem_bytes(int warps, int u, int rows)
++{
++    const int M = exl3_gemv_wmma_m(rows);
++    const size_t sb = (size_t) warps * u * 256 * sizeof(half);
++    const size_t red = (size_t) warps * M * 16 * sizeof(float);
++    return M == 32 ? (sb > red ? sb : red) : sb + red;
++}
++
++__device__ __forceinline__ void exl3_gemv_wmma_tile
++(
++    half* sb, FragB f0, FragB f1, const half* a_ptr, bool row_ok, int lane, int b_off, exl3_f8& c
++)
++{
++    union { uint4 u; half2 h2[4]; } w;
++    w.h2[0] = f0[0]; w.h2[1] = f0[1]; w.h2[2] = f1[0]; w.h2[3] = f1[1];
++    *((uint4*) (sb + lane * 8)) = w.u;
++
++    union { uint2 u[2]; exl3_h8 v; } a = {};
++    if (row_ok)
++    {
++        const uint2 lo = *((const uint2*) a_ptr);
++        const uint2 hi = *((const uint2*) (a_ptr + 8));
++        a.u[0] = make_uint2(lo.x, hi.x);
++        a.u[1] = make_uint2(lo.y, hi.y);
++    }
++
++    __syncwarp();
++    union { uint2 u[2]; exl3_h8 v; } b;
++    b.u[0] = *((const uint2*) (sb + b_off));
++    b.u[1] = *((const uint2*) (sb + b_off + 8));
++    c = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a.v, b.v, c);
++}
++
++__device__ __forceinline__ void exl3_gemv_wmma_tile2
++(
++    half* sb, FragB f0, FragB f1, const half* a_ptr0, const half* a_ptr1, bool row_ok0, bool row_ok1,
++    int lane, int b_off, exl3_f8& c0, exl3_f8& c1
++)
++{
++    union { uint4 u; half2 h2[4]; } w;
++    w.h2[0] = f0[0]; w.h2[1] = f0[1]; w.h2[2] = f1[0]; w.h2[3] = f1[1];
++    *((uint4*) (sb + lane * 8)) = w.u;
++
++    union AV { uint2 u[2]; exl3_h8 v; };
++    AV a0 = {}, a1 = {};
++    if (row_ok0)
++    {
++        const uint2 lo = *((const uint2*) a_ptr0);
++        const uint2 hi = *((const uint2*) (a_ptr0 + 8));
++        a0.u[0] = make_uint2(lo.x, hi.x);
++        a0.u[1] = make_uint2(lo.y, hi.y);
++    }
++    if (row_ok1)
++    {
++        const uint2 lo = *((const uint2*) a_ptr1);
++        const uint2 hi = *((const uint2*) (a_ptr1 + 8));
++        a1.u[0] = make_uint2(lo.x, hi.x);
++        a1.u[1] = make_uint2(lo.y, hi.y);
++    }
++
++    __syncwarp();
++    union { uint2 u[2]; exl3_h8 v; } b;
++    b.u[0] = *((const uint2*) (sb + b_off));
++    b.u[1] = *((const uint2*) (sb + b_off + 8));
++    c0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0.v, b.v, c0);
++    c1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1.v, b.v, c1);
++}
++
++template <int bits, bool c_fp32, int cb, int WARPS_PER_BLOCK, int U, int M>
++__device__ __forceinline__ void exl3_gemv_wmma_body
++(
++    const half* __restrict__ A,
++    const uint16_t* __restrict__ B,
++    const int n_tiles,
++    const int tile_n,
++    const int size_k,
++    void* Cb,
++    const int64_t row_off,
++    const int ldc,
++    const int size_m,
++    const half* __restrict__ svh,
++    int* seg_counters
++)
++{
++#if defined(__gfx1200__) || defined(__gfx1201__)
++    static_assert(M == 8 || M == 16 || M == 32, "WMMA GEMV row tile");
++    constexpr int MT = M == 32 ? 2 : 1;
++    const int warp_id = threadIdx.x / 32;
++    const int lane = threadIdx.x % 32;
++
++    extern __shared__ char shared_mem[];
++    half* sb = ((half*) shared_mem) + warp_id * U * 256;
++    float* sh_red = M == 32 ? (float*) shared_mem
++                            : (float*) (shared_mem + WARPS_PER_BLOCK * U * 256 * sizeof(half));
++
++    const int num_k_tiles = size_k / 16;
++    const int chunk = (num_k_tiles + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK;
++    const int kb0 = warp_id * chunk;
++    const int kb1 = kb0 + chunk < num_k_tiles ? kb0 + chunk : num_k_tiles;
++
++    const int h = lane >> 4;
++    const int r = lane & 15;
++    bool row_ok[MT];
++    const half* a_row[MT];
++    uint32_t a_off[MT];
++    typedef __attribute__((address_space(1))) const uint2 exl3_g_u2;
++    exl3_g_char* a_g = (exl3_g_char*) (const char*) exl3_uni_ptr(A);
++    #pragma unroll
++    for (int mt = 0; mt < MT; ++mt)
++    {
++        const int row = 16 * mt + r;
++        row_ok[mt] = row < size_m;
++        a_row[mt] = A + (int64_t) (row_ok[mt] ? row : 0) * size_k + 4 * h;
++        a_off[mt] = (uint32_t) (((row_ok[mt] ? row : 0) * size_k + 4 * h) * sizeof(half));
++    }
++    const int b_off = 32 * (r & 7) + 4 * (r >> 3) + 16 * h;
++
++    constexpr int R = Exl3LanePlan<bits>::R;
++    constexpr int tile_bytes = Exl3Width<bits>::tile_bytes;
++    const Exl3LanePlan<bits> lp = exl3_lane_plan<bits>(lane);
++    uint32_t off[R];
++    #pragma unroll
++    for (int i = 0; i < R; ++i) off[i] = lp.off[i];
++    const uint32_t b_stride = (uint32_t) exl3_uni(n_tiles) * tile_bytes;
++    exl3_g_char* b_c = (exl3_g_char*) (const char*) exl3_uni_ptr(B)
++                       + ((size_t) exl3_uni(kb0) * exl3_uni(n_tiles) + exl3_uni(tile_n)) * tile_bytes;
++
++    exl3_f8 cu[MT][U];
++    #pragma unroll
++    for (int mt = 0; mt < MT; ++mt)
++        #pragma unroll
++        for (int u = 0; u < U; ++u) cu[mt][u] = exl3_f8{};
++    int kt = exl3_uni(kb0);
++    const int kend = exl3_uni(kb1);
++    for (; kt + U <= kend; kt += U)
++    {
++        #pragma unroll
++        for (int i = 0; i < R; ++i) exl3_opaque(off[i]);
++        uint32_t raw[U][R];
++        #pragma unroll
++        for (int u = 0; u < U; ++u)
++            #pragma unroll
++            for (int i = 0; i < R; ++i)
++                raw[u][i] = exl3_ld_g(b_c + (size_t) u * b_stride, off[i]);
++        union AV { uint2 u2[2]; exl3_h8 v; };
++        AV av[MT][U];
++        #pragma unroll
++        for (int mt = 0; mt < MT; ++mt)
++        {
++            exl3_opaque(a_off[mt]);
++            #pragma unroll
++            for (int u = 0; u < U; ++u)
++            {
++                exl3_g_char* ap = a_g + (size_t) (kt + u) * 32;
++                const uint2 lo = *(exl3_g_u2*) (ap + a_off[mt]);
++                const uint2 hi = *(exl3_g_u2*) (ap + a_off[mt] + 16);
++                av[mt][u].u2[0] = make_uint2(lo.x, hi.x);
++                av[mt][u].u2[1] = make_uint2(lo.y, hi.y);
++            }
++        }
++        #pragma unroll
++        for (int u = 0; u < U; ++u)
++        {
++            FragB f0, f1;
++            exl3_dq_tile_decode<bits, cb>(raw[u], lp, f0, f1);
++            union { uint4 u4; half2 h2[4]; } w;
++            w.h2[0] = f0[0]; w.h2[1] = f0[1]; w.h2[2] = f1[0]; w.h2[3] = f1[1];
++            *((uint4*) (sb + u * 256 + lane * 8)) = w.u4;
++        }
++        __syncwarp();
++        #pragma unroll
++        for (int u = 0; u < U; ++u)
++        {
++            union { uint2 u2[2]; exl3_h8 v; } b;
++            b.u2[0] = *((const uint2*) (sb + u * 256 + b_off));
++            b.u2[1] = *((const uint2*) (sb + u * 256 + b_off + 8));
++            #pragma unroll
++            for (int mt = 0; mt < MT; ++mt)
++                cu[mt][u] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av[mt][u].v, b.v, cu[mt][u]);
++        }
++        __syncwarp();
++        b_c += (size_t) U * b_stride;
++    }
++    for (; kt < kend; ++kt)
++    {
++        uint32_t raw[R];
++        #pragma unroll
++        for (int i = 0; i < R; ++i) raw[i] = exl3_ld_g(b_c, off[i]);
++        FragB f0, f1;
++        exl3_dq_tile_decode<bits, cb>(raw, lp, f0, f1);
++        if constexpr (MT == 1)
++            exl3_gemv_wmma_tile(sb, f0, f1, a_row[0] + kt * 16, row_ok[0], lane, b_off, cu[0][0]);
++        else
++            exl3_gemv_wmma_tile2(sb, f0, f1, a_row[0] + kt * 16, a_row[1] + kt * 16, row_ok[0], row_ok[1],
++                                 lane, b_off, cu[0][0], cu[1][0]);
++        __syncwarp();
++        b_c += b_stride;
++    }
++    exl3_f8 c[MT];
++    #pragma unroll
++    for (int mt = 0; mt < MT; ++mt)
++    {
++        c[mt] = cu[mt][0];
++        #pragma unroll
++        for (int u = 1; u < U; ++u) c[mt] += cu[mt][u];
++    }
++
++    if constexpr (M == 32) __syncthreads();
++    if (M > 8 || lane < 16)
++    {
++        #pragma unroll
++        for (int mt = 0; mt < MT; ++mt)
++            #pragma unroll
++            for (int i = 0; i < 8; ++i)
++                sh_red[(warp_id * M + 16 * mt + 8 * h + i) * 16 + r] = c[mt][i];
++    }
++    __syncthreads();
++    if (warp_id != 0) return;
++
++    float acc[M];
++    #pragma unroll
++    for (int i = 0; i < M; ++i)
++    {
++        float t = 0.0f;
++        if (lane < 16)
++        {
++            #pragma unroll
++            for (int w = 0; w < WARPS_PER_BLOCK; ++w) t += sh_red[(w * M + i) * 16 + lane];
++        }
++        acc[i] = t;
++    }
++    exl3_gemv_fused_epilogue_mr<c_fp32, M>
++    (
++        acc, Cb, row_off, ldc, size_m, tile_n, lane, svh, seg_counters + tile_n / 8
++    );
++#else
++    __builtin_trap();
++#endif
++}
++
++template <int bits, bool c_fp32, int cb, int WARPS_PER_BLOCK, int U, int M>
++static __global__
++__launch_bounds__(WARPS_PER_BLOCK * 32)
++__attribute__((amdgpu_flat_work_group_size(WARPS_PER_BLOCK * 32, WARPS_PER_BLOCK * 32)))
++void exl3_gemv_wmma_dot_single
++(
++    Exl3GemvMrParams* __restrict__ pb,
++    const int size_k,
++    const int size_n,
++    const int size_m
++)
++{
++    exl3_gemv_wmma_body<bits, c_fp32, cb, WARPS_PER_BLOCK, U, M>
++    (
++        pb->A_had, pb->B, size_n / 16, blockIdx.x, size_k,
++        pb->C, 0, size_n, size_m, pb->svh, pb->seg_counters
++    );
++}
++
++// Multi-matrix form (unweighted single-token path, including sliced Attention QKV / GDN QKVZ)
++template <int bits, bool c_fp32, int cb, int WARPS_PER_BLOCK, int U, int M>
++static __global__
++__launch_bounds__(WARPS_PER_BLOCK * 32)
++__attribute__((amdgpu_flat_work_group_size(WARPS_PER_BLOCK * 32, WARPS_PER_BLOCK * 32)))
++void exl3_gemv_wmma_dot_multi
++(
++    Exl3GemvMrParams* __restrict__ pb,
++    const uintptr_t* __restrict__ B_list,
++    const uintptr_t* __restrict__ svh_list,
++    const half* __restrict__ A_had,
++    const int size_k,
++    const int size_n,
++    const int size_m,
++    const int bszm,
++    const int min_index,
++    const int max_index,
++    const int* __restrict__ size_n_list,
++    void* const* __restrict__ c_list,
++    const int* __restrict__ n_stride_list,
++    const int* __restrict__ had_src_list
++)
++{
++    const int j = blockIdx.y;
++    const int tile_n = blockIdx.x;
++    int orig_pos;
++    const int mat_index = exl3_mgemv_mat_index(pb->indices, j, bszm, min_index, max_index, &orig_pos);
++    if (mat_index < 0) return;   // block-uniform
++    const int n_j = size_n_list ? size_n_list[mat_index] : size_n;
++    const int n_tiles_j = n_j / 16;
++    if (tile_n >= n_tiles_j) return;   // block-uniform
++    const int b_n_tiles = n_stride_list ? (n_stride_list[mat_index] / 16) : n_tiles_j;
++    const int ldc = n_stride_list ? n_stride_list[mat_index] : (c_list ? n_j : size_n);
++    const int had_slot = had_src_list ? had_src_list[j] : j;
++    exl3_gemv_wmma_body<bits, c_fp32, cb, WARPS_PER_BLOCK, U, M>
++    (
++        A_had + (int64_t) had_slot * size_m * size_k, (const uint16_t*) B_list[mat_index], b_n_tiles, tile_n, size_k,
++        c_list ? c_list[mat_index] : pb->Cm,
++        c_list ? 0 : (int64_t) j * size_m * size_n,
++        ldc,
++        size_m, (const half*) svh_list[mat_index], pb->seg_counters + j * (size_n / 128)
++    );
++}
++
++static inline bool exl3_gemv_wmma_enabled(int device)
++{
++    const char* env = std::getenv("EXL3_GEMV_WMMA");
++    static std::atomic<int8_t> eligible[64] = {};
++    if (!env || atoi(env) == 0 || device < 0 || device >= 64) return false;
++    int8_t e = eligible[device].load(std::memory_order_relaxed);
++    if (!e)
++    {
++        hipDeviceProp_t props{};
++        bool ok = hipGetDeviceProperties(&props, device) == hipSuccess && props.warpSize == 32 &&
++                  (std::strncmp(props.gcnArchName, "gfx1200", 7) == 0 ||
++                   std::strncmp(props.gcnArchName, "gfx1201", 7) == 0) &&
++                  (props.gcnArchName[7] == '\0' || props.gcnArchName[7] == ':');
++        e = ok ? 1 : -1;
++        eligible[device].store(e, std::memory_order_relaxed);
++    }
++    return e > 0;
++}
++
++static inline int exl3_gemv_wmma_unroll()
++{
++    const char* env = std::getenv("EXL3_GEMV_WMMA_U");
++    int v = env ? atoi(env) : 4;
++    return v >= 4 ? 4 : (v >= 2 ? 2 : 1);
++}
++
+ template <int bits, bool c_fp32, int cb, int WARPS_PER_BLOCK, int M>
+ static __global__
+ __launch_bounds__(WARPS_PER_BLOCK * 32)
+@@ -1186,6 +1533,47 @@ static inline int exl3_gemv_mr_warps(int size_k, int n_tiles, int bszm)
+         case EXL3_HALF_BITS(3): LAUNCH_MR_CB(EXL3_HALF_BITS(3), 2, kernel_name, __VA_ARGS__); break; \
+     }
+ 
++// K x codebook x warps x U dispatch for the WMMA entry points (integer bitrates)
++#define LAUNCH_WMMA_M(kernel, bits_val, codebook, warps_val, u_val, m_val, ...) \
++    if (c_fp32) hipLaunchKernelGGL((kernel<bits_val, true, codebook, warps_val, u_val, m_val>), grid, block, smem, stream, __VA_ARGS__); \
++    else hipLaunchKernelGGL((kernel<bits_val, false, codebook, warps_val, u_val, m_val>), grid, block, smem, stream, __VA_ARGS__);
++#define LAUNCH_WMMA_U(kernel, bits_val, codebook, warps_val, u_val, ...) \
++    if (size_m <= 8) { LAUNCH_WMMA_M(kernel, bits_val, codebook, warps_val, u_val, 8, __VA_ARGS__) } \
++    else if (size_m <= 16) { LAUNCH_WMMA_M(kernel, bits_val, codebook, warps_val, u_val, 16, __VA_ARGS__) } \
++    else { LAUNCH_WMMA_M(kernel, bits_val, codebook, warps_val, u_val, 32, __VA_ARGS__) }
++#define LAUNCH_WMMA_W(kernel, bits_val, codebook, warps_val, ...) \
++    switch (u) { \
++        case 1: LAUNCH_WMMA_U(kernel, bits_val, codebook, warps_val, 1, __VA_ARGS__) break; \
++        case 2: LAUNCH_WMMA_U(kernel, bits_val, codebook, warps_val, 2, __VA_ARGS__) break; \
++        default: LAUNCH_WMMA_U(kernel, bits_val, codebook, warps_val, 4, __VA_ARGS__) break; \
++    }
++#define LAUNCH_WMMA_CB(kernel, bits_val, codebook, ...) \
++    switch (warps) { \
++        case 4:  LAUNCH_WMMA_W(kernel, bits_val, codebook, 4, __VA_ARGS__) break; \
++        case 8:  LAUNCH_WMMA_W(kernel, bits_val, codebook, 8, __VA_ARGS__) break; \
++        case 16: LAUNCH_WMMA_W(kernel, bits_val, codebook, 16, __VA_ARGS__) break; \
++    }
++#define LAUNCH_WMMA_K(kernel, bits_val, ...) \
++    switch (cb) { \
++        case 0: LAUNCH_WMMA_CB(kernel, bits_val, 0, __VA_ARGS__) break; \
++        case 1: LAUNCH_WMMA_CB(kernel, bits_val, 1, __VA_ARGS__) break; \
++        case 2: LAUNCH_WMMA_CB(kernel, bits_val, 2, __VA_ARGS__) break; \
++    }
++#define LAUNCH_WMMA(kernel, ...) \
++    switch (K) { \
++        case 1: LAUNCH_WMMA_K(kernel, 1, __VA_ARGS__) break; \
++        case 2: LAUNCH_WMMA_K(kernel, 2, __VA_ARGS__) break; \
++        case 3: LAUNCH_WMMA_K(kernel, 3, __VA_ARGS__) break; \
++        case 4: LAUNCH_WMMA_K(kernel, 4, __VA_ARGS__) break; \
++        case 5: LAUNCH_WMMA_K(kernel, 5, __VA_ARGS__) break; \
++        case 6: LAUNCH_WMMA_K(kernel, 6, __VA_ARGS__) break; \
++        case 7: LAUNCH_WMMA_K(kernel, 7, __VA_ARGS__) break; \
++        case 8: LAUNCH_WMMA_K(kernel, 8, __VA_ARGS__) break; \
++        case EXL3_HALF_BITS(1): LAUNCH_WMMA_CB(kernel, EXL3_HALF_BITS(1), 2, __VA_ARGS__) break; \
++        case EXL3_HALF_BITS(2): LAUNCH_WMMA_CB(kernel, EXL3_HALF_BITS(2), 2, __VA_ARGS__) break; \
++        case EXL3_HALF_BITS(3): LAUNCH_WMMA_CB(kernel, EXL3_HALF_BITS(3), 2, __VA_ARGS__) break; \
++    }
++
+ bool exl3_gemv_multirow_try_launch
+ (
+     const half* A_ptr,
+@@ -1207,6 +1595,7 @@ bool exl3_gemv_multirow_try_launch
+ {
+     if (size_m < exl3_gemv_mr_min_m(size_n / 16) || size_m > exl3_gemv_max_m()) return false;
+     if (!exl3_gemv_mr_k_ok(K, cb)) return false;
++    if (size_m > 8 && !exl3_gemv_wmma_enabled(device)) return false;
+     if (size_k % 128 || size_n % 128) return false;
+     if (!suh_ptr || !A_had_ptr || !svh_ptr) return false;
+     if (size_n / 128 > EXL3_MGEMV_SEG_COUNTERS) return false;
+@@ -1235,6 +1624,19 @@ bool exl3_gemv_multirow_try_launch
+         }
+     }
+ 
++    // 2w. gfx12 WMMA GEMV (see exl3_gemv_wmma_dot_single), integer and half-integer bitrates
++    if (exl3_gemv_wmma_enabled(device) && size_m >= 2)
++    {
++        const int n_tiles = size_n / 16;
++        const int warps = exl3_gemv_mr_warps(size_k, n_tiles, 1);
++        dim3 grid(n_tiles, 1);
++        dim3 block(warps * 32);
++        const int u = exl3_gemv_wmma_unroll();
++        size_t smem = exl3_gemv_wmma_smem_bytes(warps, u, size_m);
++        LAUNCH_WMMA(exl3_gemv_wmma_dot_single, pb, size_k, size_n, size_m)
++        return true;
++    }
++
+     // 2. GEMV, M rows per warp, fused output epilogue
+     {
+         const int n_tiles = size_n / 16;
+@@ -1283,9 +1685,11 @@ bool exl3_mgemv_multirow_try_launch
+ {
+     if (size_m < exl3_gemv_mr_min_m(size_n / 16) || size_m > exl3_gemv_max_m()) return false;
+     if (!exl3_gemv_mr_k_ok(K, cb)) return false;
++    if (size_m > 8 && !exl3_gemv_wmma_enabled(device)) return false;
+     if (size_k % 128 || size_n % 128) return false;
+     // Weighted calls (MoE down) at m == 1 with the mgemv epilogue; see the header
+     const bool weighted = weights_ptr != nullptr;
++    if (size_m > 8 && (weighted || num_tokens != 1)) return false;
+     if (weighted && (size_m != 1 || !exl3_gemv_mr_weighted_enabled())) return false;
+     if (weighted)
+     {
+@@ -1330,6 +1734,21 @@ bool exl3_mgemv_multirow_try_launch
+         }
+     }
+ 
++    // 2w. gfx12 WMMA GEMV, unweighted single-token calls at integer and half-integer bitrates (including sliced QKV / GDN QKVZ)
++    if (exl3_gemv_wmma_enabled(device) && !weighted && num_tokens == 1 && size_m >= 2)
++    {
++        const int n_tiles = size_n / 16;
++        const int warps = exl3_gemv_mr_warps(size_k, n_tiles, bszm);
++        const int u = exl3_gemv_wmma_unroll();
++        dim3 grid(n_tiles, bszm);
++        dim3 block(warps * 32);
++        size_t smem = exl3_gemv_wmma_smem_bytes(warps, u, size_m);
++        LAUNCH_WMMA(exl3_gemv_wmma_dot_multi, pb, B_ptr_ptr, svh_ptr_ptr, A_had_ptr,
++                    size_k, size_n, size_m, bszm, min_index, max_index, size_n_list, c_list,
++                    n_stride_list, had_src_list)
++        return true;
++    }
++
+     // 2. GEMV
+     {
+         const int n_tiles = size_n / 16;
+@@ -1474,6 +1893,12 @@ bool exl3_mgemv_multirow_conv1d_try_launch
+     return true;
+ }
+ 
++#undef LAUNCH_WMMA
++#undef LAUNCH_WMMA_K
++#undef LAUNCH_WMMA_CB
++#undef LAUNCH_WMMA_W
++#undef LAUNCH_WMMA_U
++#undef LAUNCH_WMMA_M
+ #undef LAUNCH_MR
+ #undef LAUNCH_MR_K
+ #undef LAUNCH_MR_CB
+diff --git a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cuh b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cuh
+index 2b126654cfe4f38161e5a252a1fd70b87d540890..d79289ef65609bcefde8f0cae5edc821b893d3d8 100644
+--- a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cuh
++++ b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cuh
+@@ -1,7 +1,7 @@
+ #pragma once
+ 
+ // =============================================================================
+-// Multi-row GEMV for RDNA, m = 2..8 -- host interface
++// Multi-row GEMV for RDNA, m = 2..32 (m > 8: gfx12 WMMA only) -- host interface
+ // =============================================================================
+ //
+ // See exl3_gemv_multirow_rdna.cu for the design. Both entry points return
+@@ -13,7 +13,7 @@
+ 
+ class Graph;
+ 
+-// EXL3_GEMV_MAX_M (default 8, clamp 1..8): the largest m the multi-row GEMV
++// EXL3_GEMV_MAX_M (default 32, clamp 1..32): the largest m the multi-row GEMV
+ // takes; 1 switches the path off. Re-read per call.
+ int exl3_gemv_max_m();
+ 
+diff --git a/exllamav3/exllamav3_ext/stloader.cpp b/exllamav3/exllamav3_ext/stloader.cpp
+index 6c151b41860077ff19d8001b094659ab6492e85e..8b039334f48fe8b8c910e6592434db7e4bc04f16 100644
+--- a/exllamav3/exllamav3_ext/stloader.cpp
++++ b/exllamav3/exllamav3_ext/stloader.cpp
+@@ -12,6 +12,9 @@
+ #include "stloader_cu.cuh"
+ #include <cerrno>
+ #include <cstring>
++#ifdef _WIN32
++#include <filesystem>
++#endif
+ 
+ // A run is one contiguous file read covering one or more jobs. Small gaps between jobs (tensors
+ // in the same region that load elsewhere, e.g. to a different device) are read through and
+@@ -540,6 +543,10 @@ void stloader_read
+ std::vector<uintptr_t> stloader_open_file(const char* filename)
+ {
+     std::vector<uintptr_t> handles;
++    #ifdef _WIN32
++        // pybind11 supplies a UTF-8 filename, independent of the Windows ANSI codepage.
++        const auto native_path = std::filesystem::u8path(filename);
++    #endif
+     #ifdef __linux__
+         const int streams = 1;
+     #else
+@@ -552,10 +559,15 @@ std::vector<uintptr_t> stloader_open_file(const char* filename)
+             handles.push_back(handles[0]);
+             continue;
+         }
+-        FILE* file = fopen(filename, "rb");
++        #ifdef _WIN32
++            FILE* file = _wfopen(native_path.c_str(), L"rb");
++        #else
++            FILE* file = fopen(filename, "rb");
++        #endif
+         if (!file)
+         {
+             int errnum = errno;
++            for (auto h : handles) fclose(reinterpret_cast<FILE*>(h));
+             TORCH_CHECK(
+                 false, " ## Error opening file '", filename, "': ",
+                 std::strerror(errnum), " (errno=", errnum, ")"
+diff --git a/exllamav3/modules/attention_fn/bc_attn.py b/exllamav3/modules/attention_fn/bc_attn.py
+index 18638a9c88af070c684447de1e4f7d1d1865f661..f04964e542b39c6b07b6bc887cdd1c934d3a3458 100644
+--- a/exllamav3/modules/attention_fn/bc_attn.py
++++ b/exllamav3/modules/attention_fn/bc_attn.py
+@@ -460,13 +460,17 @@ class BCAttn:
+ 
+     def _dense_geometry(self, bsz: int, q_len: int):
+         import triton
+-        from .triton_paged import decode_row_layout
++        from .triton_paged import decode_row_layout, decode_launch_overrides, decode_split_target
+         hd_pad = triton.next_power_of_2(self.head_dim)
+         kvh = self.num_kv_heads
+         block_n, split_warps, split_stages = attn_decode_config(self.device, hd_pad)
++        env_warps, env_stages, env_block_n = decode_launch_overrides()
++        block_n = env_block_n or block_n
++        split_warps = split_warps if env_warps is None else env_warps
++        split_stages = split_stages if env_stages is None else env_stages
+         block_rows, h_blocks = decode_row_layout(q_len, self.num_q_heads // kvh, hd_pad)
+         programs = bsz * kvh * h_blocks
+-        target = 2 * _get_sm_count(self.device)
++        target = decode_split_target(_get_sm_count(self.device), q_len)
+         splits_cap = max(1, min(target // programs, 128))
+         return hd_pad, block_n, split_warps, split_stages, block_rows, programs, splits_cap
+ 
+@@ -505,7 +509,7 @@ class BCAttn:
+             _HAS_GATHER,
+             combine_subtiles,
+             decode_row_layout,
+-            _paged_attn_decode_split_kernel,
++            decode_split_kernel_for,
+             _paged_attn_decode_combine_kernel,
+             _paged_attn_decode_split_kernel_pq,
+             _paged_attn_decode_combine_kernel_pq,
+@@ -544,7 +548,8 @@ class BCAttn:
+             SOFTCAP = float(self.softcap or 0.0), FINAL = False, HAS_SINKS = False,
+             BLOCK_ROWS = block_rows, BLOCK_N = block_n,
+         )
+-        split_kernel, combine_kernel = _paged_attn_decode_split_kernel, _paged_attn_decode_combine_kernel
++        split_kernel = decode_split_kernel_for(self.k_bits if self.quant else 0, self.v_bits if self.quant else 0, hd, hd_pad)
++        combine_kernel = _paged_attn_decode_combine_kernel
+         if self.per_query:
+             # Per-query forms: factored relative states + flipped fp16 bank, sinks per (row, head) in the combine
+             rb = self.module.rel_bias
+@@ -565,8 +570,15 @@ class BCAttn:
+                 SINK_ROWS = True, REL_EXTENT = rb.extent,
+                 D_REL = d_rel, D_REL_PAD = d_rel_pad, T_W = t_w,
+             )
+-        k_split = _compile_kernel(dev, split_kernel, sig, consts, split_warps, split_stages,
+-                                  pointer_range_32 = self._pointer_range_32())
++        try:
++            k_split = _compile_kernel(dev, split_kernel, sig, consts, split_warps, split_stages,
++                                      pointer_range_32 = self._pointer_range_32())
++        except BCKernelTooLarge:
++            # Same fallback as the eager launch: a multi-stage pick that overflows at this row tile retries single-stage
++            if split_stages <= 1:
++                raise
++            k_split = _compile_kernel(dev, split_kernel, sig, consts, split_warps, 1,
++                                      pointer_range_32 = self._pointer_range_32())
+ 
+         sig_c = {
+             "partial_o": "*fp32:16", "partial_ml": "*fp32:16", "out": "*fp16:16", "h32": "*fp16:16",
+diff --git a/exllamav3/modules/attention_fn/triton_paged.py b/exllamav3/modules/attention_fn/triton_paged.py
+index 2fe34e685a46ac28998c048e72b89b6987f2d2df..ea3c713bda5e21618736b4e75f8fe6515405a273 100644
+--- a/exllamav3/modules/attention_fn/triton_paged.py
++++ b/exllamav3/modules/attention_fn/triton_paged.py
+@@ -1377,6 +1377,205 @@ def _decode_split_body(
+             tl.store(partial_ml + ml_base + rows * 2 + 1, l)
+ 
+ 
++# Q4W split-decode for 4-bit caches (EXL3_DEC_Q4W=1). The packed path unpacks a whole (head_dim, BLOCK_N) tile with a
++# broadcast + reshape that the AMD backend lowers to a 16-bit LDS shuffle per value: on gfx1201 that leaves the kernel
++# at ~1/5 of DRAM bandwidth (an fp16 cache of 3.5x the bytes runs faster). Here each tile's packed words are loaded
++# once, as (head_dim / 8, BLOCK_N); nibble j of word i is value 8 i + j, so for each j the shifted words give a
++# (head_dim / 8)-deep slice and the dot splits into 8 partial dots against q's matching columns (picked out of the
++# rotated q once per program with exact 0/1 selection dots). Only the words change layout, never unpacked values.
++# Same signature as _paged_attn_decode_split_kernel; requires 4-bit K and V and HD_PAD == head_dim.
++
++@triton.jit
++def _q4w_sel(HD: tl.constexpr, WPH: tl.constexpr, j: tl.constexpr):
++    """(HD, WPH) fp16 0/1 matrix picking column 8 i + j into column i."""
++    d = tl.arange(0, HD)
++    i = tl.arange(0, WPH)
++    return tl.where(d[:, None] == i[None, :] * 8 + j, 1.0, 0.0).to(tl.float16)
++
++
++@triton.jit
++def _q4w_slice(words, s8, j: tl.constexpr):
++    return ((((words >> (4 * j)) & 15).to(tl.float32) - 7.5) * s8).to(tl.float16)
++
++
++@triton.jit
++def _paged_attn_decode_split_q4w_kernel(
++    q, k_cache, v_cache, block_table, cache_seqlens, out, partial_o, partial_ml, k_scales, v_scales, h32,
++    split_len, num_pages_per_seq, num_splits, sinks,
++    QCK: tl.constexpr, QCV: tl.constexpr, q_len: tl.constexpr, kv_append_len: tl.constexpr,
++    n_q_heads: tl.constexpr, n_kv_heads: tl.constexpr, page_size: tl.constexpr, head_dim: tl.constexpr,
++    HD_PAD: tl.constexpr, scale: tl.constexpr, CAUSAL: tl.constexpr, WINDOW_LEFT: tl.constexpr,
++    WINDOW_RIGHT: tl.constexpr, SOFTCAP: tl.constexpr, FINAL: tl.constexpr, HAS_SINKS: tl.constexpr,
++    BLOCK_ROWS: tl.constexpr, BLOCK_N: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    split = tl.program_id(1)
++    # BC launches the grid at the split cap; splits past the live count skip the query prep entirely
++    if split >= num_splits:
++        return
++    WPH: tl.constexpr = head_dim // 8           # 4-bit words per head per token
++    qk_scale_log2e = scale * 1.4426950408889634
++    G: tl.constexpr = head_dim // 32
++    GPT: tl.constexpr = n_kv_heads * head_dim // 32
++
++    # Same dense (query position, sibling q head) rows as _paged_attn_decode_split_kernel (decode_row_layout)
++    group_size = n_q_heads // n_kv_heads
++    h_blocks = tl.cdiv(q_len * group_size, BLOCK_ROWS)
++    h_block = pid % h_blocks
++    bh = pid // h_blocks
++    batch = bh // n_kv_heads
++    kv_head = bh - batch * n_kv_heads
++
++    rows = tl.arange(0, BLOCK_ROWS)
++    row_idx = h_block * BLOCK_ROWS + rows
++    row_q = row_idx % q_len
++    row_h_local = row_idx // q_len
++    q_head = kv_head * group_size + row_h_local
++    valid_row = row_idx < q_len * group_size
++
++    offs_d = tl.arange(0, HD_PAD)
++    q_base = ((batch * q_len + row_q) * n_q_heads + q_head) * head_dim
++    q_tile = tl.load(q + q_base[:, None] + offs_d[None, :], mask=valid_row[:, None], other=0.0)
++    q_tile = _rot_h32(q_tile, h32, BLOCK_ROWS, HD_PAD)
++    q0 = tl.dot(q_tile, _q4w_sel(HD_PAD, WPH, 0)).to(tl.float16)
++    q1 = tl.dot(q_tile, _q4w_sel(HD_PAD, WPH, 1)).to(tl.float16)
++    q2 = tl.dot(q_tile, _q4w_sel(HD_PAD, WPH, 2)).to(tl.float16)
++    q3 = tl.dot(q_tile, _q4w_sel(HD_PAD, WPH, 3)).to(tl.float16)
++    q4 = tl.dot(q_tile, _q4w_sel(HD_PAD, WPH, 4)).to(tl.float16)
++    q5 = tl.dot(q_tile, _q4w_sel(HD_PAD, WPH, 5)).to(tl.float16)
++    q6 = tl.dot(q_tile, _q4w_sel(HD_PAD, WPH, 6)).to(tl.float16)
++    q7 = tl.dot(q_tile, _q4w_sel(HD_PAD, WPH, 7)).to(tl.float16)
++
++    total_k_len = tl.load(cache_seqlens + batch) + kv_append_len
++    q_abs = total_k_len - q_len + row_q
++    if WINDOW_LEFT >= 0:
++        w_lo = tl.maximum(total_k_len - q_len - WINDOW_LEFT, 0)
++        w_lo = (w_lo // BLOCK_N) * BLOCK_N
++        w_span = tl.cdiv(tl.cdiv(total_k_len - w_lo, num_splits), BLOCK_N) * BLOCK_N
++        n_start = w_lo + split * w_span
++        n_end = tl.minimum(n_start + w_span, total_k_len)
++    else:
++        n_start = split * split_len
++        n_end = tl.minimum(n_start + split_len, total_k_len)
++
++    wi = tl.arange(0, WPH)
++    m = tl.full((BLOCK_ROWS,), -float("inf"), tl.float32)
++    l = tl.full((BLOCK_ROWS,), 0.0, tl.float32)
++    acc0 = tl.zeros((BLOCK_ROWS, WPH), tl.float32)
++    acc1 = tl.zeros((BLOCK_ROWS, WPH), tl.float32)
++    acc2 = tl.zeros((BLOCK_ROWS, WPH), tl.float32)
++    acc3 = tl.zeros((BLOCK_ROWS, WPH), tl.float32)
++    acc4 = tl.zeros((BLOCK_ROWS, WPH), tl.float32)
++    acc5 = tl.zeros((BLOCK_ROWS, WPH), tl.float32)
++    acc6 = tl.zeros((BLOCK_ROWS, WPH), tl.float32)
++    acc7 = tl.zeros((BLOCK_ROWS, WPH), tl.float32)
++
++    for n0 in range(n_start, n_end, BLOCK_N):
++        offs_n = n0 + tl.arange(0, BLOCK_N)
++        mask_n = offs_n < n_end
++        page = offs_n // page_size
++        page_off = offs_n - page * page_size
++        phys = tl.load(block_table + batch * num_pages_per_seq + page, mask=mask_n, other=0)
++        tok = phys * page_size + page_off
++
++        kw = tl.load(k_cache + kv_head * WPH + tok[None, :] * (GPT * 4) + wi[:, None], mask=mask_n[None, :], other=0)
++        ks8 = tl.load(k_scales + tok[None, :] * GPT + kv_head * G + (wi // 4)[:, None], mask=mask_n[None, :], other=0.0).to(tl.float32) * 0.125
++        scores = tl.dot(q0, _q4w_slice(kw, ks8, 0))
++        scores += tl.dot(q1, _q4w_slice(kw, ks8, 1))
++        scores += tl.dot(q2, _q4w_slice(kw, ks8, 2))
++        scores += tl.dot(q3, _q4w_slice(kw, ks8, 3))
++        scores += tl.dot(q4, _q4w_slice(kw, ks8, 4))
++        scores += tl.dot(q5, _q4w_slice(kw, ks8, 5))
++        scores += tl.dot(q6, _q4w_slice(kw, ks8, 6))
++        scores += tl.dot(q7, _q4w_slice(kw, ks8, 7))
++        # log2 domain, as in _decode_split_body: the combine kernel reads the partial maxima as log2 values
++        if SOFTCAP > 0.0:
++            scores = (2.0 / (1.0 + tl.exp2(scores * (-2.0 * qk_scale_log2e / SOFTCAP))) - 1.0) * (SOFTCAP * 1.4426950408889634)
++        else:
++            scores = scores * qk_scale_log2e
++
++        valid = valid_row[:, None] & mask_n[None, :]
++        if CAUSAL:
++            valid = valid & (offs_n[None, :] <= q_abs[:, None])
++        if WINDOW_LEFT >= 0:
++            valid = valid & (offs_n[None, :] >= q_abs[:, None] - WINDOW_LEFT)
++        if WINDOW_RIGHT >= 0:
++            valid = valid & (offs_n[None, :] <= q_abs[:, None] + WINDOW_RIGHT)
++        scores = tl.where(valid, scores, -float("inf"))
++
++        m_new = tl.maximum(m, tl.max(scores, axis=1))
++        m_exp = tl.where(m_new == -float("inf"), 0.0, m_new)
++        p = tl.exp2(scores - m_exp[:, None])
++        p = tl.where(valid, p, 0.0)
++        alpha = tl.where(m == -float("inf"), 0.0, tl.exp2(m - m_exp))
++        l = l * alpha + tl.sum(p, axis=1)
++        p16 = p.to(tl.float16)
++
++        vw = tl.load(v_cache + kv_head * WPH + tok[:, None] * (GPT * 4) + wi[None, :], mask=mask_n[:, None], other=0)
++        vs8 = tl.load(v_scales + tok[:, None] * GPT + kv_head * G + (wi // 4)[None, :], mask=mask_n[:, None], other=0.0).to(tl.float32) * 0.125
++        acc0 = acc0 * alpha[:, None] + tl.dot(p16, _q4w_slice(vw, vs8, 0))
++        acc1 = acc1 * alpha[:, None] + tl.dot(p16, _q4w_slice(vw, vs8, 1))
++        acc2 = acc2 * alpha[:, None] + tl.dot(p16, _q4w_slice(vw, vs8, 2))
++        acc3 = acc3 * alpha[:, None] + tl.dot(p16, _q4w_slice(vw, vs8, 3))
++        acc4 = acc4 * alpha[:, None] + tl.dot(p16, _q4w_slice(vw, vs8, 4))
++        acc5 = acc5 * alpha[:, None] + tl.dot(p16, _q4w_slice(vw, vs8, 5))
++        acc6 = acc6 * alpha[:, None] + tl.dot(p16, _q4w_slice(vw, vs8, 6))
++        acc7 = acc7 * alpha[:, None] + tl.dot(p16, _q4w_slice(vw, vs8, 7))
++        m = m_new
++
++    if FINAL:
++        if HAS_SINKS:
++            sink = tl.load(sinks + q_head, mask=valid_row, other=0.0).to(tl.float32) * 1.4426950408889634
++            m_top = tl.maximum(m, sink)
++            alpha_s = tl.where(m == -float("inf"), 0.0, tl.exp2(m - m_top))
++            l = l * alpha_s + tl.exp2(sink - m_top)
++            acc0 = acc0 * alpha_s[:, None]
++            acc1 = acc1 * alpha_s[:, None]
++            acc2 = acc2 * alpha_s[:, None]
++            acc3 = acc3 * alpha_s[:, None]
++            acc4 = acc4 * alpha_s[:, None]
++            acc5 = acc5 * alpha_s[:, None]
++            acc6 = acc6 * alpha_s[:, None]
++            acc7 = acc7 * alpha_s[:, None]
++        inv_l = 1.0 / tl.where(l == 0.0, 1.0, l)
++        # back to head-dim order with exact selection dots (transposed), then the inverse rotation
++        out_tile = tl.dot((acc0 * inv_l[:, None]).to(tl.float16), tl.trans(_q4w_sel(HD_PAD, WPH, 0)))
++        out_tile += tl.dot((acc1 * inv_l[:, None]).to(tl.float16), tl.trans(_q4w_sel(HD_PAD, WPH, 1)))
++        out_tile += tl.dot((acc2 * inv_l[:, None]).to(tl.float16), tl.trans(_q4w_sel(HD_PAD, WPH, 2)))
++        out_tile += tl.dot((acc3 * inv_l[:, None]).to(tl.float16), tl.trans(_q4w_sel(HD_PAD, WPH, 3)))
++        out_tile += tl.dot((acc4 * inv_l[:, None]).to(tl.float16), tl.trans(_q4w_sel(HD_PAD, WPH, 4)))
++        out_tile += tl.dot((acc5 * inv_l[:, None]).to(tl.float16), tl.trans(_q4w_sel(HD_PAD, WPH, 5)))
++        out_tile += tl.dot((acc6 * inv_l[:, None]).to(tl.float16), tl.trans(_q4w_sel(HD_PAD, WPH, 6)))
++        out_tile += tl.dot((acc7 * inv_l[:, None]).to(tl.float16), tl.trans(_q4w_sel(HD_PAD, WPH, 7)))
++        out_tile = _rot_h32(out_tile, h32, BLOCK_ROWS, HD_PAD)
++        out_base = ((batch * q_len + row_q) * n_q_heads + q_head) * head_dim
++        tl.store(out + out_base[:, None] + offs_d[None, :], out_tile, mask=valid_row[:, None])
++    else:
++        if split < num_splits:
++            po_base = (pid * num_splits + split) * BLOCK_ROWS * HD_PAD
++            tl.store(partial_o + po_base + rows[:, None] * HD_PAD + (wi * 8 + 0)[None, :], acc0)
++            tl.store(partial_o + po_base + rows[:, None] * HD_PAD + (wi * 8 + 1)[None, :], acc1)
++            tl.store(partial_o + po_base + rows[:, None] * HD_PAD + (wi * 8 + 2)[None, :], acc2)
++            tl.store(partial_o + po_base + rows[:, None] * HD_PAD + (wi * 8 + 3)[None, :], acc3)
++            tl.store(partial_o + po_base + rows[:, None] * HD_PAD + (wi * 8 + 4)[None, :], acc4)
++            tl.store(partial_o + po_base + rows[:, None] * HD_PAD + (wi * 8 + 5)[None, :], acc5)
++            tl.store(partial_o + po_base + rows[:, None] * HD_PAD + (wi * 8 + 6)[None, :], acc6)
++            tl.store(partial_o + po_base + rows[:, None] * HD_PAD + (wi * 8 + 7)[None, :], acc7)
++            ml_base = (pid * num_splits + split) * BLOCK_ROWS * 2
++            tl.store(partial_ml + ml_base + rows * 2, m)
++            tl.store(partial_ml + ml_base + rows * 2 + 1, l)
++
++
++def decode_split_kernel_for(qck, qcv, head_dim, hd_pad):
++    """The split-decode kernel to use: Q4W when enabled and applicable, else the generic one."""
++    if (os.environ.get("EXL3_DEC_Q4W", "0") != "0" and qck == 4 and qcv == 4 and hd_pad == head_dim
++            and head_dim >= 128):
++        return _paged_attn_decode_split_q4w_kernel
++    return _paged_attn_decode_split_kernel
++
++
++
++
+ # The decode kernels as the graph paths launch them (bc_attn, bc_shared_kv: compiled from an explicit signature,
+ # arguments by position, sinks last), and the per-query variants taking a relative bias table and per-query sinks
+ @triton.jit
+@@ -1637,7 +1836,10 @@ def decode_row_layout(q_len: int, group_size: int, hd_pad: int) -> tuple[int, in
+     32 rows pays off at every head_dim up to 256 on Ampere, Blackwell and RDNA3 alike, the fp32
+     accumulator notwithstanding, since the tile loads dominate; at least 16 rows, the dots' minimum."""
+     rows = q_len * group_size
+-    block_rows = max(16, min(32, triton.next_power_of_2(rows)))
++    # EXL3_DEC_GROUP=1: all of a kv head's rows in one program, so each K/V tile is read and dequantized once
++    # per kv head however long the verify step (on gfx1201 the 32-row cap costs 1.6x at 60k context, q_len 8)
++    cap = 128 if os.environ.get("EXL3_DEC_GROUP", "0") != "0" else 32
++    block_rows = max(16, min(cap, triton.next_power_of_2(rows)))
+     return block_rows, triton.cdiv(rows, block_rows)
+ 
+ 
+@@ -1655,6 +1857,39 @@ def combine_subtiles(block_rows: int, hd_pad: int) -> tuple[int, int]:
+ 
+ _decode_sm_count = {}
+ 
++def _env_pow2(name: str) -> int | None:
++    """A power-of-two launch override from the environment, None when unset"""
++    if not (v := os.environ.get(name)):
++        return None
++    n = int(v)
++    if n <= 0 or n & (n - 1):
++        raise ValueError(f"{name}={v}: must be a positive power of two")
++    return n
++
++def decode_launch_overrides(num_warps: int | None = None, num_stages: int | None = None,
++                            block_n: int | None = None) -> tuple[int | None, int | None, int | None]:
++    """Fills each of (num_warps, num_stages, block_n) left as None from EXL3_DEC_WARPS / EXL3_DEC_STAGES /
++    EXL3_DEC_BLOCK_N (still None when unset). Both the eager split-decode launch and the BC graph build resolve
++    through here, so a fallback keeps the tuning. An env value is only read (and validated) when it applies."""
++    if num_warps is None:
++        num_warps = _env_pow2("EXL3_DEC_WARPS")
++    if num_stages is None and (v := os.environ.get("EXL3_DEC_STAGES")):
++        num_stages = int(v)
++        if num_stages < 0:
++            raise ValueError(f"EXL3_DEC_STAGES={v}: must be non-negative")
++    if block_n is None:
++        block_n = _env_pow2("EXL3_DEC_BLOCK_N")
++    return num_warps, num_stages, block_n
++
++def decode_split_target(sm_count: int, q_len: int) -> int:
++    """Programs to aim for across (kv-head row blocks x splits). EXL3_DEC_SPLIT_MULT overrides the per-SM factor;
++    with EXL3_DEC_GROUP=1 it defaults to the gfx1201 sweep's best (8 for single-token decode, 4 for verify)."""
++    if (v := os.environ.get("EXL3_DEC_SPLIT_MULT")):
++        return int(float(v) * sm_count)
++    if os.environ.get("EXL3_DEC_GROUP", "0") != "0":
++        return (8 if q_len == 1 else 4) * sm_count
++    return 2 * sm_count
++
+ def paged_attn_triton_decode(
+     q: torch.Tensor,
+     k: torch.Tensor | None,
+@@ -1675,8 +1910,8 @@ def paged_attn_triton_decode(
+     qc: tuple | None = None,            # (k_scales, v_scales, k_bits, v_bits): caches are packed int32
+     pre_appended_len: int = 0,          # new tokens already written to the cache; count but don't append
+     n_kv_heads_override: int | None = None,
+-    num_warps: int | None = None,
+-    num_stages: int | None = None,
++    num_warps: int | None = None,       # None: EXL3_DEC_WARPS, else the backend default
++    num_stages: int | None = None,      # None: EXL3_DEC_STAGES, else the backend default
+     rel_bias: torch.Tensor | None = None,   # (bsz, q_len, q_heads, extent), see AttnArgs.rel_bias; sinks may
+                                             # then also be per query, (bsz, q_len, q_heads)
+ ) -> torch.Tensor:
+@@ -1735,7 +1970,6 @@ def paged_attn_triton_decode(
+     )
+     per_query = sink_rows or rel_extent > 0
+     d_rel_pad = max(16, triton.next_power_of_2(d_rel)) if d_rel > 0 else 16
+-    split_kernel = _paged_attn_decode_split_kernel_pq if per_query else _paged_attn_decode_split_kernel
+ 
+     if qc is not None:
+         k_scales, v_scales, qck, qcv = qc
+@@ -1743,9 +1977,11 @@ def paged_attn_triton_decode(
+     else:
+         k_scales, v_scales, qck, qcv = q, q, 0, 0
+         h32 = q
++    split_kernel = _paged_attn_decode_split_kernel_pq if per_query else decode_split_kernel_for(qck, qcv, head_dim, hd_pad)
+ 
+-    # K + V tiles in smem across num_stages; on small-smem devices the ladder halves the kv tile. Tile and
+-    # launch shape per backend / architecture (util/backend.py) unless the caller sets them
++    # Tile and launch shape: explicit arguments win over the EXL3_DEC_* overrides, which win over the
++    # per backend / architecture defaults (util/backend.py)
++    num_warps, num_stages, block_n = decode_launch_overrides(num_warps, num_stages, block_n)
+     cfg_block_n, cfg_warps, cfg_stages = attn_decode_config(q.device, hd_pad)
+     if d_rel > 0 and q_len > 1 and not ROCM:
+         # Multi-query factored bias gathers a (BLOCK_ROWS, T_W) fp16 slab: 8 warps / 1 stage avoids spills
+@@ -1754,7 +1990,12 @@ def paged_attn_triton_decode(
+         num_warps = cfg_warps
+     if num_stages is None:
+         num_stages = cfg_stages
+-    candidates = halving_ladder(cfg_block_n) if block_n is None else [block_n]
++    # K + V tiles in smem across num_stages; on small-smem devices the ladder halves the kv tile, then retries
++    # single-stage (a multi-stage pick, e.g. EXL3_DEC_STAGES, can overflow at the widest row tiles)
++    block_ns = halving_ladder(cfg_block_n) if block_n is None else [block_n]
++    candidates = [(num_stages, bn) for bn in block_ns]
++    if num_stages > 1:
++        candidates += [(1, bn) for bn in block_ns]
+ 
+     group_size = n_q_heads // n_kv_heads
+     block_rows, h_blocks = decode_row_layout(q_len, group_size, hd_pad)
+@@ -1771,13 +2012,16 @@ def paged_attn_triton_decode(
+     dev = q.device.index
+     if dev not in _decode_sm_count:
+         _decode_sm_count[dev] = torch.cuda.get_device_properties(q.device).multi_processor_count
+-    target = 2 * _decode_sm_count[dev]
++    target = decode_split_target(_decode_sm_count[dev], q_len)
++
++    def split_count(block_n):
++        if num_splits is not None:
++            return num_splits
++        return max(1, min(target // programs, triton.cdiv(max_k_len, 1 * block_n), 128))
+ 
+     def prepare(block_n):
+         """Split count, partial buffers and the split kernel's argument list for one kv tile."""
+-        splits = num_splits
+-        if splits is None:
+-            splits = max(1, min(target // programs, triton.cdiv(max_k_len, 1 * block_n), 128))
++        splits = split_count(block_n)
+         split_len = triton.cdiv(triton.cdiv(max_k_len, splits), block_n) * block_n
+         if splits > 1:
+             partial_o = torch.empty(programs * splits * block_rows * hd_pad, dtype = torch.float32, device = q.device)
+@@ -1799,13 +2043,16 @@ def paged_attn_triton_decode(
+         return args, splits, partial_o, partial_ml
+ 
+     with torch.cuda.device(q.device):
++        # The single-split (FINAL) specialization has its own footprint, and the automatic split count depends on
++        # the kv tile, so the key carries FINAL per candidate
++        finals = tuple(split_count(bn) == 1 for _, bn in candidates)
+         pick_key = (head_dim, hd_pad, qck, qcv, q_len, block_rows, h_blocks, bool(causal), window_left >= 0,
+-                    window_right >= 0, has_sinks, num_warps, num_stages, candidates[0]) + \
++                    window_right >= 0, has_sinks, num_warps, tuple(candidates), finals, split_kernel.__name__) + \
+                    ((sink_rows, rel_extent, d_rel, d_rel_pad) if per_query else ())
+-        block_n = pick_config(
++        num_stages, block_n = pick_config(
+             q.device, "paged_attn_decode", pick_key, candidates,
+-            lambda bn: shared_bytes(split_kernel, prepare(bn)[0],
+-                                    num_warps = num_warps, num_stages = num_stages))
++            lambda c: shared_bytes(split_kernel, prepare(c[1])[0],
++                                   num_warps = num_warps, num_stages = c[0]))
+         args, num_splits, partial_o, partial_ml = prepare(block_n)
+ 
+         if k is not None and kv_append_len:
+diff --git a/exllamav3/modules/mlp.py b/exllamav3/modules/mlp.py
+index dd272bb3f16a62d77c33a12cea2bf301b5205680..c4bf5f43fe1fec32f8f955ce084338117cb31f54 100644
+--- a/exllamav3/modules/mlp.py
++++ b/exllamav3/modules/mlp.py
+@@ -13,7 +13,6 @@ from ..constants import MAX_MLP_INTERMEDIATE
+ from ..model.model_tp_alloc import TPAllocation
+ from .multilinear import MultiLinear
+ from .quant.exl3 import LinearEXL3
+-from ..util.backend import DECODE_MAX_BSZ
+ from ..util.tensor import g_tensor_cache
+ 
+ _FUSED_INT8_ACT_IDS = {"silu": 0, "gelu": 1, "relu2": 2}
+@@ -23,9 +22,14 @@ _FUSED_INT8_ACT_IDS = {"silu": 0, "gelu": 1, "relu2": 2}
+ _mlp_sub_chunk = int(os.environ.get("EXL3_PREFILL_SUB_CHUNK", "4096"))
+ 
+ # Rows the statics of the one-call decode paths are sized for (BC_GatedMLP, BC_BlockSparseMLP). Has to match
+-# MAX_BSZN in exllamav3_ext/libtorch/mlp.h on every backend. Which batches take those paths is a separate,
+-# per-backend choice: DECODE_MAX_BSZ
++# MAX_BSZN in exllamav3_ext/libtorch/mlp.h on every backend.
+ MAX_BSZN = 32
++_raw = os.environ.get("EXL3_BC_MLP_MAX_ROWS", "").strip()
++_bc_mlp_max_rows = max(1, min(int(_raw), MAX_BSZN)) if _raw else MAX_BSZN
++del _raw
++
++# Forward controls acted on by Linear.forward that fused BC_GatedMLP would skip
++_PER_PROJECTION_PARAMS = ("capture", "capture_sens", "quant_preserve", "ovr", "reconstruct")
+ 
+ 
+ def gated_act_slopes(activation_fn: str, g: torch.Tensor, u: torch.Tensor, act_limit: float, act_limit2: float = 0.0):
+@@ -492,11 +496,14 @@ class MLP(Module):
+             self._lora_refresh()
+         bsz, q_len, _ = x.shape
+         use_lora = params.get("use_lora", True)
++        out_dt = out_dtype or self.out_dtype
+         if (
+             self.bc is not None and bsz == 1 and q_len == 1 and
+-            x.dtype == torch.float16 and x.is_contiguous() and (self._lora_bc or not use_lora)
++            x.dtype == torch.float16 and x.is_contiguous() and (self._lora_bc or not use_lora) and
++            out_dt == self.out_dtype and
++            not any(k in params for k in _PER_PROJECTION_PARAMS)
+         ):
+-            d = torch.empty((bsz, q_len, self.out_size), dtype = out_dtype or self.out_dtype, device = x.device)
++            d = torch.empty((bsz, q_len, self.out_size), dtype = out_dt, device = x.device)
+             self.bc.run_bsz1(x, d, use_lora)
+             if self.tp_reduce:
+                 self.tp_collect(params["backend"], d)
+@@ -1045,12 +1052,20 @@ class GatedMLP(Module):
+ 
+         for s in r:
+ 
+-            if self.bc is not None and bsz * q_len <= DECODE_MAX_BSZ and (self._lora_bc or not use_lora):
+-                d = torch.empty_like(x, dtype = out_dtype or self.out_dtype)
++            out_dt = out_dtype or self.out_dtype
++            per_proj = any(k in params for k in _PER_PROJECTION_PARAMS)
++            if (
++                self.bc is not None
++                and bsz * q_len <= _bc_mlp_max_rows
++                and (self._lora_bc or not use_lora)
++                and out_dt in (torch.half, torch.float)
++                and not per_proj
++            ):
++                d = torch.empty_like(x, dtype = out_dt)
+                 xv = x.view(1, bsz * q_len, dim)     # local view: x itself feeds every slice
+                 self.bc.run_bszN(xv, d.view(xv.shape), use_lora)
+ 
+-            elif self.multi_gu[s] is None or bsz * q_len > 32:
++            elif self.multi_gu[s] is None or bsz * q_len > 32 or per_proj:
+                 g = self.gates[s].forward(x, params)
+                 u = self.ups[s].forward(x, params)
+                 if "capture_sens" in params:
+diff --git a/exllamav3/modules/transformer.py b/exllamav3/modules/transformer.py
+index 508c688dd0801935fffb9e4026322afae5f7bc1e..2a492cd6aba3d115bec5e09b6264b0bf69a12601 100644
+--- a/exllamav3/modules/transformer.py
++++ b/exllamav3/modules/transformer.py
+@@ -347,6 +347,7 @@ class TransformerBlock(Module):
+         if (
+             export_state
+             and isinstance(tail_hc, GatedResidual)
++            and params.get("df2_hc_tap") != "hc_mean"
+             and tail_hc.next_site is not None
+             and not params.get("prefill")
+         ):
+diff --git a/setup.py b/setup.py
+index 4ecefd760d17a97a45437c5d03bbe28ca42561b3..6007be3c233474a37d8764ab9feb720723bf656d 100644
+--- a/setup.py
++++ b/setup.py
+@@ -1,3 +1,4 @@
++import glob
+ import importlib.util
+ import os
+ 
+@@ -39,7 +40,9 @@ if windows:
+     # No -std flags here: torch's cpp_extension appends its own (unconditionally on the Windows
+     # nvcc path), and a second -std argument is a fatal nvcc error, not an override.
+     extra_cflags += ["/Ox", "/Zc:preprocessor", "/DWIN32_LEAN_AND_MEAN", "/DNOMINMAX"]
+-    extra_cuda_cflags += ["-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-Xcompiler=/Zc:preprocessor"]
++    extra_cuda_cflags += ["-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX"]
++    if not (torch and torch_version.hip):
++        extra_cuda_cflags += ["-Xcompiler=/Zc:preprocessor"]
+     if ext_debug:
+         extra_cflags += ["/Zi"]
+         extra_cuda_cflags += []
+@@ -73,17 +76,35 @@ sources = [
+ 
+ if hip:
+     cuda_flags.use_rocm_sdk_devel(cpp_extension)
+-    extra_cflags += cuda_flags.hip_include_flags(sources_dir)
++    # Header dependencies for the HIP rule (torch writes none), as the JIT build does: an edited header
++    # rebuilds the units that include it, and nothing else
++    cuda_flags.patch_hip_ninja_file_writer(cpp_extension)
++    if windows:
++        # HIP headers name std::int32_t etc. without including <cstdint> themselves
++        extra_cflags += ["/FIcstdint"]
++    if windows:
++        # MSVC takes the force-include and include path in its own spelling (it ignores -include)
++        _rocm_dir = os.path.abspath(os.path.join(sources_dir, "rocm"))
++        extra_cflags += ["/FI" + os.path.join(_rocm_dir, "compat.h"), "/I" + os.path.join(_rocm_dir, "include")]
++    else:
++        extra_cflags += cuda_flags.hip_include_flags(sources_dir)
+     extra_cuda_cflags += cuda_flags.hip_include_flags(sources_dir)
+ 
+ # The ROCm extension calls hipBLAS directly (hgemm.cu, graph.cu). On Windows the linker needs the import library
+ # of every DLL the extension calls into: cuBLAS and cuBLASLt (igemm_had.cu)
+-libraries = ["cublas", "cublasLt"] if windows else ["hipblas"] if hip else []
++libraries = ["hipblas"] if hip else ["cublas", "cublasLt"] if windows else []
+ 
+ # Windows, opt-in: CPU MoE kernel units through clang-cl (EXL3_MOE_CLANG_CL, see cuda_flags.clang_cl_for_cpu_units)
+ if precompile and torch and windows and (clang_cl := cuda_flags.clang_cl_for_cpu_units()):
+     cuda_flags.patch_clang_cl_ninja_file_writer(cpp_extension, clang_cl)
+     print(f" -- CPU MoE kernel units compiled with clang-cl: {clang_cl}")
++# Windows ROCm: half/float conversions in host code call compiler-rt (__truncsfhf2 etc.), which MSVC's
++# linker does not pull in by itself; link the builtins archive that ships with the SDK's clang
++extra_link_args = []
++if hip and windows:
++    _rt = sorted(glob.glob(os.path.join(cpp_extension.ROCM_HOME or "", "lib", "llvm", "lib", "clang", "*", "lib", "windows", "clang_rt.builtins-x86_64.lib")))
++    if _rt:
++        extra_link_args.append(_rt[-1])
+ 
+ setup_kwargs = (
+     {
+@@ -93,6 +114,7 @@ setup_kwargs = (
+                 sources,
+                 extra_compile_args=extra_compile_args,
+                 libraries=libraries,
++                extra_link_args=extra_link_args,
+             )
+         ],
+         "cmdclass": {"build_ext": cpp_extension.BuildExtension},
+diff --git a/tests/kernels/attention/test_paged_decode_layout.py b/tests/kernels/attention/test_paged_decode_layout.py
+index a10e92a6d739ea8c146e77f2f02ddeaaa1edb635..ab7c0510ac6e9f38b36376d8b31b0e5a27a8f3ff 100644
+--- a/tests/kernels/attention/test_paged_decode_layout.py
++++ b/tests/kernels/attention/test_paged_decode_layout.py
+@@ -11,6 +11,7 @@ import torch
+ from exllamav3.modules.attention_fn.triton_paged import (
+     decode_row_layout, paged_attn_triton_decode, paged_attn_triton_prefill,
+ )
++from exllamav3.modules.attention_fn import smem
+ from testlib.attention import rand_packed_cache
+ 
+ 
+@@ -23,7 +24,8 @@ def make_caches(n_kv, head_dim, bits, num_pages, page_size, device):
+ 
+ 
+ @pytest.mark.nogpu
+-def test_row_layout_shapes():
++def test_row_layout_shapes(monkeypatch):
++    monkeypatch.delenv("EXL3_DEC_GROUP", raising = False)
+     # 5-token verify over a 6-head group: one 32-row program
+     assert decode_row_layout(5, 6, 128) == (32, 1)
+     assert decode_row_layout(5, 6, 256) == (32, 1)
+@@ -33,6 +35,18 @@ def test_row_layout_shapes():
+     assert decode_row_layout(1, 1, 256) == (16, 1)
+ 
+ 
++@pytest.mark.nogpu
++def test_row_layout_shapes_group_override(monkeypatch):
++    # EXL3_DEC_GROUP=1: rows capped at 128 instead of 32, so a kv head's rows share one program while they fit
++    monkeypatch.setenv("EXL3_DEC_GROUP", "1")
++    assert decode_row_layout(8, 8, 128) == (64, 1)
++    assert decode_row_layout(8, 6, 256) == (64, 1)
++    assert decode_row_layout(16, 6, 256) == (128, 1)
++    assert decode_row_layout(1, 6, 256) == (16, 1)
++    assert decode_row_layout(16, 16, 128) == (128, 2)
++    assert decode_row_layout(16, 32, 128) == (128, 4)
++
++
+ @pytest.mark.parametrize("head_dim", [128, 256])
+ @pytest.mark.parametrize("bits", [0, 4])
+ @pytest.mark.parametrize("q_len", [1, 2, 3, 5, 8])
+@@ -56,3 +70,17 @@ def test_decode_layout_vs_prefill(device, head_dim, bits, q_len, group, num_spli
+     o_dec = paged_attn_triton_decode(**common, num_splits = num_splits)
+     o_pre = paged_attn_triton_prefill(**common)
+     torch.testing.assert_close(o_dec, o_pre, rtol = 0, atol = 2e-3)
++
++
++@pytest.mark.parametrize("split_order", [(1, 16), (16, 1)])
++@torch.inference_mode()
++def test_decode_stage_fallback(device, monkeypatch, split_order):
++    # EXL3_DEC_STAGES=2 with the Q4W kernel at a 128-row tile (16 q heads per kv head, 8-token verify, head_dim 256)
++    # overflows 64 KB of shared memory, single-split (FINAL) only on gfx1201; the launch must drop to single-stage
++    # instead of raising, and a pick cached for one split count must not be reused for the other
++    for name, value in (("EXL3_DEC_GROUP", "1"), ("EXL3_DEC_Q4W", "1"), ("EXL3_DEC_STAGES", "2"),
++                        ("EXL3_DEC_BLOCK_N", "16")):
++        monkeypatch.setenv(name, value)
++    monkeypatch.setattr(smem, "_picks", {})
++    for num_splits in split_order:
++        test_decode_layout_vs_prefill(device, head_dim = 256, bits = 4, q_len = 8, group = 16, num_splits = num_splits)

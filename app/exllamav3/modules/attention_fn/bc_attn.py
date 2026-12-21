@@ -1,11 +1,12 @@
+import math
 import os
 
 import torch
-from ...util.backend import ROCM, ATTN_SPLIT_WARPS_STAGES, attn_decode_config
+from ...util.backend import ROCM, ATTN_SPLIT_WARPS_STAGES, DECODE_MAX_BSZ, attn_decode_config
 
 from ...ext import exllamav3_ext as ext
 from ...constants import PAGE_SIZE
-from ...util.tensor import g_tensor_cache
+from ...util.tensor import g_tensor_cache, get_for_device
 from .smem import smem_limit
 
 """
@@ -36,6 +37,13 @@ and gathered split kernels live in qsa_triton.py. A module with an indexer that 
 declines the BC path outright: an unarmed graph would let the planes go stale under dense decode
 and poison later sparse selection.
 
+Inkling2 family: modules with head clips in place of head norms, key / value convolutions, or a relative
+position bias and sinks projected per query arm the matching stage groups (set_head_clip, set_kv_conv,
+set_query_terms), and their slots take the per-query forms of the attention kernels. Such a module may be
+handed separate query, key and value inputs; an instance serves one input form (the builders' callers key
+on it). The conv mode of a step (settled, speculative pass, incremental speculative step) selects the slot
+regime.
+
 Enabled by default; EXL3_BC_ATTN=0 disables the path. Unsupported module/cache configurations
 fall back to the dispatch path by design (build_bc_attn returns None); unexpected failures
 while building the path raise.
@@ -55,12 +63,23 @@ MAX_BSZ = 8
 MAX_QLEN = 16
 MAX_R = MAX_BSZ * MAX_QLEN
 
+def decode_slot_ok(bsz: int, q_len: int) -> bool:
+    """Slots of BC_Attention and BC_GatedDeltaNetSplit: batches past MAX_BSZ at shorter queries, with the row
+    count within MAX_R, which is what the statics are sized for"""
+    return bsz <= DECODE_MAX_BSZ and q_len <= MAX_QLEN and bsz * q_len <= MAX_R
+_CONV_MAX_K = 16    # taps of the conv update kernel (CONV1D_MAX_K)
+
 _kernel_cache = {}
 _sm_count = {}
 
 
 def _is_pow2(n: int) -> bool:
     return n > 0 and (n & (n - 1)) == 0
+
+
+def _qsa_kp_pool(block_topk: int) -> int:
+    """Width of the per-row selected block list (pool_idx)"""
+    return -(-block_topk // 32) * 32
 
 
 class BCKernelTooLarge(RuntimeError):
@@ -149,7 +168,7 @@ class BCAttn:
         return w
 
     def __init__(self, module, cache_k, cache_v, k_scales = None, v_scales = None,
-                 k_bits = 0, v_bits = 0, qsa_layer = None):
+                 k_bits = 0, v_bits = 0, qsa_layer = None, hot = None):
         self.module = module
         self.device = torch.device(module.device)
         self.head_dim = module.head_dim
@@ -158,7 +177,8 @@ class BCAttn:
         self.num_kv_heads = module.num_kv_heads
         self.hidden_size = module.hidden_size
         self.sm_scale = module.sm_scale
-        self.window_size = module.sliding_window
+        wr = getattr(module, "window_right", 0)
+        self.window_size = (module.sliding_window, wr) if wr and module.sliding_window >= 0 else module.sliding_window
         self.softcap = module.logit_softcapping
 
         self.quant = k_bits > 0
@@ -170,6 +190,10 @@ class BCAttn:
             h32 = _get_h32(self.device)
         else:
             h32 = g_tensor_cache.get(self.device, (1,), torch.half, "bca_dummy")
+        for name, t in (("cache_k", self.cache_k), ("cache_v", self.cache_v),
+                        ("k_scales", self.k_scales), ("v_scales", self.v_scales), ("h32", h32)):
+            if t is not None:
+                assert t.data_ptr() % 16 == 0, f"BC_Attention: {name} must be 16-byte aligned"
         self.max_pages = self.cache_k.shape[0]
 
         # Padded hidden dim (gpt-oss): the quantized projections' K is the 128-aligned width;
@@ -180,9 +204,11 @@ class BCAttn:
         rope = module.rope
         mkv = module.multi_kv
         mqg = module.multi_qg
-        mqkv = getattr(module, "multi_qkv", None)
+        mqkv = getattr(module, "multi_qkv_bc", None) or getattr(module, "multi_qkv", None)
         w = max(self.hidden_padded, self.num_q_heads * self.head_dim)
-        xh = g_tensor_cache.get(self.device, (2 * MAX_R * w,), torch.half, "bca_xh")
+        n_src = max(2, mqkv.num_src if mqkv is not None else 2)
+        xh_elems = max(2 * MAX_R * w, n_src * MAX_R * self.hidden_padded)
+        xh = g_tensor_cache.get(self.device, (xh_elems,), torch.half, "bca_xh")
 
         self.o_dtype = module.o_proj.inner.default_out_dtype
         self.use_k_as_v = getattr(module, "use_k_as_v", False)
@@ -231,6 +257,8 @@ class BCAttn:
             gate_softplus = self.gate_softplus,
             g_proj = module.g_proj.inner.bc if (self.gate_mode == 2 and self._has_bc(module.g_proj)) else None,
             g_weight = self.g_weight,
+            # the fp16 gate's linear, for its runtime LoRA (the gemm reads g_weight directly)
+            g_proj_fp16 = module.g_proj.inner.bc if self.g_weight is not None else None,
             qg_ptrs_trellis = mqg.ptrs_trellis if mqg is not None else None,
             qg_ptrs_suh = mqg.ptrs_suh if mqg is not None else None,
             qg_ptrs_svh = mqg.ptrs_svh if mqg is not None else None,
@@ -270,71 +298,230 @@ class BCAttn:
             sinks = self.sinks,
         )
 
-        # QSA indexer (Qwen3.8-Flash-Next): arm the sparse-selection stages. The armed instance
-        # maintains the raw/pooled key planes in-graph on every step (both regimes), so the
-        # caller must not also run the eager plane upkeep
+        # QSA indexer (Qwen3.8-Flash-Next) / NoPE DSA Lightning Indexer (NemoChonk): arm the
+        # sparse-selection stages. The armed instance maintains the key planes in-graph on every
+        # step (both regimes), so the caller must not also run the eager plane upkeep
         self.qsa = qsa_layer is not None
+        self.qsa_dsa = False
         if self.qsa:
+            from ..qsa_indexer import DSAIndexer
             idx = module.qsa_indexer
             self.qsa_idx = idx
             self.qsa_layer = qsa_layer
             self.qsa_threshold = idx.sparse_threshold()
-            self.bc.set_qsa(
-                qk_proj = idx.index_qk_proj.inner.bc,
-                q_norm_w = idx.q_layernorm.weight.data.half().contiguous(),
-                k_norm_w = idx.k_layernorm.weight.data.half().contiguous(),
-                norm_eps = idx.q_layernorm.rms_norm_eps,
-                n_heads = idx.n_heads,
-                head_dim = idx.head_dim,
-                topk = idx.block_topk,
-                compress_ratio = idx.compress_ratio,
-                raw_plane = qsa_layer.raw_k.view(-1, idx.head_dim),
-                pool_plane = qsa_layer.pooled.view(-1, idx.head_dim),
+            self.qsa_dsa = isinstance(idx, DSAIndexer)
+            qsa_pool_plane = qsa_layer.pooled.view(-1, idx.head_dim)
+            if self.qsa_dsa:
+                dsa_q_in_norm_w = idx.q_input_norm.weight.data.half().contiguous()
+                dsa_q_in_norm_b = (
+                    idx.q_input_norm.bias.data.half().contiguous()
+                    if idx.q_input_norm.bias is not None else None
+                )
+                dsa_k_norm_w = idx.k_norm.weight.data.half().contiguous()
+                dsa_k_norm_b = (
+                    idx.k_norm.bias.data.half().contiguous()
+                    if idx.k_norm.bias is not None else None
+                )
+                dsa_wq_w = self._fp16_gate_weight(idx.wq_b)
+                dsa_wk_w = self._fp16_gate_weight(idx.wk)
+                dsa_weights_w = self._fp16_gate_weight(idx.weights_proj)
+                for name, t in (("dsa_q_in_norm_w", dsa_q_in_norm_w), ("dsa_q_in_norm_b", dsa_q_in_norm_b),
+                                ("dsa_k_norm_w", dsa_k_norm_w), ("dsa_k_norm_b", dsa_k_norm_b),
+                                ("qsa_pool_plane", qsa_pool_plane)):
+                    if t is not None:
+                        assert t.data_ptr() % 16 == 0, f"BC_Attention: {name} must be 16-byte aligned"
+                self.bc.set_dsa(
+                    q_in_norm_w = dsa_q_in_norm_w,
+                    q_in_norm_b = dsa_q_in_norm_b,
+                    wq_b_w = dsa_wq_w,
+                    wk_w = dsa_wk_w,
+                    k_norm_w = dsa_k_norm_w,
+                    k_norm_b = dsa_k_norm_b,
+                    weights_w = dsa_weights_w,
+                    norm_eps = float(idx.norm_eps),
+                    n_heads = idx.n_heads,
+                    head_dim = idx.head_dim,
+                    topk = idx.block_topk,
+                    pool_plane = qsa_pool_plane,
+                )
+            else:
+                qsa_q_norm_w = idx.q_layernorm.weight.data.half().contiguous()
+                qsa_k_norm_w = idx.k_layernorm.weight.data.half().contiguous()
+                qsa_raw_plane = qsa_layer.raw_k.view(-1, idx.head_dim)
+                for name, t in (("qsa_q_norm_w", qsa_q_norm_w), ("qsa_k_norm_w", qsa_k_norm_w),
+                                ("qsa_raw_plane", qsa_raw_plane), ("qsa_pool_plane", qsa_pool_plane),
+                                ("inv_freq", rope.inv_freq if rope is not None else None)):
+                    if t is not None:
+                        assert t.data_ptr() % 16 == 0, f"BC_Attention: {name} must be 16-byte aligned"
+                self.bc.set_qsa(
+                    qk_proj = idx.index_qk_proj.inner.bc,
+                    q_norm_w = qsa_q_norm_w,
+                    k_norm_w = qsa_k_norm_w,
+                    norm_eps = idx.q_layernorm.rms_norm_eps,
+                    n_heads = idx.n_heads,
+                    head_dim = idx.head_dim,
+                    topk = idx.block_topk,
+                    compress_ratio = idx.compress_ratio,
+                    raw_plane = qsa_raw_plane,
+                    pool_plane = qsa_pool_plane,
+                )
+        # Sysmem-offloaded QSA layer with a VRAM hot block cache: attention kernels read hot.hot
+        # through a block -> slot table rebuilt in-graph each step; appends and plane updates keep
+        # writing to the authoritative host planes
+        self.hot = hot
+        if hot is not None:
+            assert self.qsa, "BC_Attention: hot block cache requires a QSA layer"
+            self.qsa_kp_pool = _qsa_kp_pool(idx.block_topk)
+            hosts = [cache_k, cache_v] + ([k_scales, v_scales] if self.quant else [])
+            assert len(hot.host) == len(hosts) and all(
+                h.data_ptr() == t.data_ptr() for h, t in zip(hot.host, hosts)), \
+                "BC_Attention: hot block cache must front this layer's K/V planes"
+            assert hot.block == idx.compress_ratio
+            rows = _hot_rows(hot, self.qsa_threshold, self.qsa_kp_pool)
+            assert rows > 0, "BC_Attention: hot block cache too small for any decode step"
+            self.hot_vbt = g_tensor_cache.get(self.device, (rows, hot.slot_of.numel()), torch.int32, "bca_qsa_vbt")
+            for t in hot.hot + [self.hot_vbt]:
+                assert t.data_ptr() % 16 == 0, "BC_Attention: hot planes must be 16-byte aligned"
+            self.bc.set_hot(
+                hot_k = hot.hot[0],
+                hot_v = hot.hot[1],
+                hot_k_scales = hot.hot[2] if self.quant else None,
+                hot_v_scales = hot.hot[3] if self.quant else None,
+                slot_of = hot.slot_of,
+                owner = hot.owner,
+                stamp = hot.stamp,
+                claim = hot.claim,
+                state = hot.state,
+                misses = hot.misses,
+                vbt = self.hot_vbt,
             )
+        # Inkling2 family: head clips, key / value convolutions, per-query logit terms
+        from ..rel_bias import HeadClip
+        self.clip = isinstance(module.q_norm, HeadClip)
+        self.kv_conv = getattr(module, "k_conv", None) is not None
+        self.per_query = getattr(module, "rel_bias", None) is not None
+        self.log_scale = False
+        if self.clip:
+            qc, kc = module.q_norm, module.k_norm
+            self.bc.set_head_clip(
+                q_scale = qc.scale, q_threshold = qc.threshold,
+                q_log_alpha = qc.log_alpha, q_log_floor = float(qc.log_floor),
+                k_scale = kc.scale, k_threshold = kc.threshold,
+                k_log_alpha = kc.log_alpha, k_log_floor = float(kc.log_floor),
+            )
+            self.log_scale = bool(qc.log_alpha or kc.log_alpha)
+        if self.kv_conv:
+            kc, vc = module.k_conv, module.v_conv
+            self.bc.set_kv_conv(
+                k_weight = kc.weight, v_weight = vc.weight,
+                k_dyn = kc.dyn_proj, v_dyn = vc.dyn_proj,
+                k_offset = kc.tail_offset, v_offset = vc.tail_offset,
+                groups = kc.num_heads,
+            )
+        if self.per_query:
+            rb = module.rel_bias
+            assert rb.bank_rev.data_ptr() % 16 == 0, "BC_Attention: rel_bank must be 16-byte aligned"
+            sink_w, sink_b = _sink_weights(module)
+            self.bc.set_query_terms(
+                rel_proj = rb.proj.inner.bc,
+                rel_scale = rb.clip.scale, rel_bank = rb.bank_rev, rel_threshold = rb.clip.threshold,
+                rel_log_alpha = rb.clip.log_alpha, rel_log_floor = float(rb.clip.log_floor),
+                sink_weight = sink_w, sink_bias = sink_b,
+            )
+            self.log_scale = self.log_scale or bool(rb.clip.log_alpha)
         self.slot_widths = {}
+        self.static_caps = {}
+
+    def autosplit_prepare(self):
+        """Configure slots whose statics bound every served decode shape before autosplit measures."""
+        regimes = (0, 1) if self.qsa else (0,)
+        if self.hot is None:
+            for r in regimes:
+                for b, q in ((1, 1), (MAX_BSZ, MAX_QLEN)):
+                    self._configure(b, q, True, r)
+            return
+        slots = []
+        caps = self.static_caps
+        for r in regimes:
+            served = [
+                (b, q) for b in range(1, DECODE_MAX_BSZ + 1) for q in range(1, MAX_QLEN + 1)
+                if decode_slot_ok(b, q) and self._hot_serves(b, q, r)
+            ]
+            for b, q in served:
+                pn_o, pn_ml = self._partial_sizes(b, q, r)
+                caps["bca_po"] = max(caps.get("bca_po", 0), pn_o)
+                caps["bca_ml"] = max(caps.get("bca_ml", 0), pn_ml)
+            for key in (lambda s: (s[0] * s[1], s[0]), lambda s: (s[0], s[0] * s[1])):
+                slot = (*max(served, key = key), r) if served else None
+                if slot is not None and slot not in slots:
+                    slots.append(slot)
+        for b, q, r in sorted(slots, key = lambda s: -s[0] * s[1]):
+            self._configure(b, q, True, r)
+
+    def _dense_geometry(self, bsz: int, q_len: int):
+        import triton
+        from .triton_paged import decode_row_layout, decode_launch_overrides, decode_split_target
+        hd_pad = triton.next_power_of_2(self.head_dim)
+        kvh = self.num_kv_heads
+        block_n, split_warps, split_stages = attn_decode_config(self.device, hd_pad)
+        env_warps, env_stages, env_block_n = decode_launch_overrides()
+        block_n = env_block_n or block_n
+        split_warps = split_warps if env_warps is None else env_warps
+        split_stages = split_stages if env_stages is None else env_stages
+        block_rows, h_blocks = decode_row_layout(q_len, self.num_q_heads // kvh, hd_pad)
+        programs = bsz * kvh * h_blocks
+        target = decode_split_target(_get_sm_count(self.device), q_len)
+        splits_cap = max(1, min(target // programs, 128))
+        return hd_pad, block_n, split_warps, split_stages, block_rows, programs, splits_cap
+
+    def _partial_sizes(self, bsz: int, q_len: int, regime: int) -> tuple[int, int]:
+        if self.qsa and regime == 1:
+            return self._qsa_partial_sizes(bsz * q_len)
+        hd_pad, _, _, _, block_rows, programs, splits_cap = self._dense_geometry(bsz, q_len)
+        return programs * splits_cap * block_rows * hd_pad, programs * splits_cap * block_rows * 2
+
+    def _bucketed(self, tag: str, numel: int, dtype: torch.dtype) -> torch.Tensor:
+        if self.hot is not None:
+            nb = max(numel, self.static_caps.get(tag, 0))
+            self.static_caps[tag] = nb
+            return g_tensor_cache.get_bucketed(self.device, nb, dtype, tag)[:numel]
+        return g_tensor_cache.get_bucketed(self.device, numel, dtype, tag)
+
+    def _static(self, tag: str, shape: tuple, dtype: torch.dtype) -> torch.Tensor:
+        if self.hot is not None:
+            return self._bucketed(tag, math.prod(shape), dtype).view(shape)
+        return g_tensor_cache.get(self.device, shape, dtype, tag)
 
     def _pointer_range_32(self) -> bool:
         """Whether the split kernels may assume 32-bit buffer offsets (AMD buffer loads): every
-        allocation they address is under 2 GB. The caches are the only ones that can be larger; the
-        rest are graph statics, partials and the block table"""
-        if not ROCM:
+        allocation they address is under 2 GB. The caches (and QSA planes) are the only ones that
+        can be larger; the rest are graph statics, partials and the block table"""
+        if not ROCM or (self.qsa and getattr(self.qsa_layer, "sysmem", False)):
             return False
-        caches = (self.cache_k, self.cache_v, self.k_scales, self.v_scales)
+        caches = [self.cache_k, self.cache_v, self.k_scales, self.v_scales]
+        if self.qsa:
+            caches += [self.qsa_layer.raw_k, self.qsa_layer.pooled]
         return all(t.untyped_storage().nbytes() < 2 ** 31 for t in caches if isinstance(t, torch.Tensor))
 
     def _configure(self, bsz: int, q_len: int, causal: bool, regime: int):
         import triton
         from .triton_paged import (
+            _HAS_GATHER,
             combine_subtiles,
             decode_row_layout,
-            decode_launch_overrides,
-            decode_split_target,
             decode_split_kernel_for,
             _paged_attn_decode_combine_kernel,
+            _paged_attn_decode_split_kernel_pq,
+            _paged_attn_decode_combine_kernel_pq,
             _paged_kv_update_kernel,
             _normalize_window,
         )
 
         dev = self.device
         hd = self.head_dim
-        hd_pad = triton.next_power_of_2(hd)   # kernel tile width (zero-padded past hd)
         qh, kvh = self.num_q_heads, self.num_kv_heads
-        group_size = qh // kvh
-
-        # Per backend / architecture defaults (util/backend.py), each overridable by EXL3_DEC_* (shared with
-        # the eager launch, so a fallback keeps the tuning)
-        block_n, split_warps, split_stages = attn_decode_config(dev, hd_pad)
-        env_warps, env_stages, env_block_n = decode_launch_overrides()
-        block_n = env_block_n or block_n
-        split_warps = split_warps if env_warps is None else env_warps
-        split_stages = split_stages if env_stages is None else env_stages
-        block_rows, h_blocks = decode_row_layout(q_len, group_size, hd_pad)
-        programs = bsz * kvh * h_blocks
-
-        # The live split count and split length are runtime kernel arguments derived from the
-        # block-table bound per call (patched into the graph); the grid is sized to the cap
-        target = decode_split_target(_get_sm_count(dev), q_len)
-        splits_cap = max(1, min(target // programs, 128))
+        hd_pad, block_n, split_warps, split_stages, block_rows, programs, splits_cap = \
+            self._dense_geometry(bsz, q_len)
         window_left, window_right = _normalize_window(self.window_size)
 
         cache_t = "*i32" if self.quant else "*fp16"
@@ -355,20 +542,42 @@ class BCAttn:
         consts = dict(
             QCK = self.k_bits, QCV = self.v_bits,
             q_len = q_len, kv_append_len = q_len, n_q_heads = qh, n_kv_heads = kvh,
-            page_size = PAGE_SIZE, head_dim = hd, HD_PAD = hd_pad, scale = float(self.sm_scale),
+            page_size = PAGE_SIZE if self.hot is None else self.hot.block,
+            head_dim = hd, HD_PAD = hd_pad, scale = float(self.sm_scale),
             CAUSAL = bool(causal), WINDOW_LEFT = window_left, WINDOW_RIGHT = window_right,
             SOFTCAP = float(self.softcap or 0.0), FINAL = False, HAS_SINKS = False,
             BLOCK_ROWS = block_rows, BLOCK_N = block_n,
         )
-        split_fn = decode_split_kernel_for(self.k_bits if self.quant else 0, self.v_bits if self.quant else 0, hd, hd_pad)
+        split_kernel = decode_split_kernel_for(self.k_bits if self.quant else 0, self.v_bits if self.quant else 0, hd, hd_pad)
+        combine_kernel = _paged_attn_decode_combine_kernel
+        if self.per_query:
+            # Per-query forms: factored relative states + flipped fp16 bank, sinks per (row, head) in the combine
+            rb = self.module.rel_bias
+            d_rel = rb.d_rel
+            d_rel_pad = max(16, triton.next_power_of_2(d_rel))
+            if q_len > 1 and not _HAS_GATHER:
+                raise BCKernelTooLarge("BC_Attention: factored rel_bias with q_len > 1 requires tl.gather")
+            t_w = triton.next_power_of_2(block_n + max(q_len - 1, 0)) if q_len > 1 else 16
+            if q_len > 1 and not ROCM:
+                split_warps, split_stages = 8, 1
+            split_kernel, combine_kernel = _paged_attn_decode_split_kernel_pq, _paged_attn_decode_combine_kernel_pq
+            sig = sig | {
+                "rel": "*fp16:16", "rel_bank": "*fp16:16",
+                "SINK_ROWS": "constexpr", "REL_EXTENT": "constexpr",
+                "D_REL": "constexpr", "D_REL_PAD": "constexpr", "T_W": "constexpr",
+            }
+            consts = consts | dict(
+                SINK_ROWS = True, REL_EXTENT = rb.extent,
+                D_REL = d_rel, D_REL_PAD = d_rel_pad, T_W = t_w,
+            )
         try:
-            k_split = _compile_kernel(dev, split_fn, sig, consts, split_warps, split_stages,
+            k_split = _compile_kernel(dev, split_kernel, sig, consts, split_warps, split_stages,
                                       pointer_range_32 = self._pointer_range_32())
         except BCKernelTooLarge:
             # Same fallback as the eager launch: a multi-stage pick that overflows at this row tile retries single-stage
             if split_stages <= 1:
                 raise
-            k_split = _compile_kernel(dev, split_fn, sig, consts, split_warps, 1,
+            k_split = _compile_kernel(dev, split_kernel, sig, consts, split_warps, 1,
                                       pointer_range_32 = self._pointer_range_32())
 
         sig_c = {
@@ -383,21 +592,36 @@ class BCAttn:
             n_q_heads = qh, n_kv_heads = kvh, head_dim = hd, HD_PAD = hd_pad, V_DIM = self.v_head_dim,
             BLOCK_ROWS = block_rows, ROWS_SUB = rows_sub, D_SUB = d_sub,
         )
-        k_combine = _compile_kernel(dev, _paged_attn_decode_combine_kernel, sig_c, consts_c, 4, 1)
+        if self.per_query or self.gate_mode in (2, 3):
+            # A full output gate (gate_mode 2/3) is fused directly into the combine epilogue
+            # (BC_Attention skips its separate mul_sigmoid launch). gate is gate_a[1] (mode 2)
+            # or gate_b (mode 3), 16-byte aligned whenever (qh * hd) % 8 == 0
+            combine_kernel = _paged_attn_decode_combine_kernel_pq
+            gate_t = "*fp16:16" if (qh * hd) % 8 == 0 else "*fp16"
+            sig_c = sig_c | {"SINK_ROWS": "constexpr", "gate": gate_t, "HAS_GATE": "constexpr"}
+            consts_c = consts_c | dict(
+                HAS_SINKS = True if self.per_query else (self.sinks is not None),
+                SINK_ROWS = self.per_query,
+                HAS_GATE = self.gate_mode in (2, 3),
+            )
+        k_combine = _compile_kernel(dev, combine_kernel, sig_c, consts_c, 4, 1, pointer_range_32 = ROCM)
         k_combine.grid_y = (block_rows // rows_sub) * (hd_pad // d_sub)
 
         k_update = None
         if not self.quant:
+            # v is kv[1] at byte offset R * kvh * hd * 2: 16-byte aligned whenever hd % 8 == 0
+            v_t = "*fp16:16" if hd % 8 == 0 else "*fp16"
             sig_u = {
-                "k": "*fp16", "v": "*fp16", "k_cache": "*fp16", "v_cache": "*fp16",
-                "block_table": "*i32", "cache_seqlens": "*i32", "num_pages_per_seq": "i32",
+                "k": "*fp16:16", "v": v_t, "k_cache": "*fp16:16", "v_cache": "*fp16:16",
+                "block_table": "*i32:16", "cache_seqlens": "*i32", "num_pages_per_seq": "i32",
             } | {n: "constexpr" for n in (
                 "kv_append_len", "n_kv_heads", "page_size", "head_dim", "BLOCK_D")}
             consts_u = dict(
                 kv_append_len = q_len, n_kv_heads = kvh, page_size = PAGE_SIZE,
                 head_dim = hd, BLOCK_D = triton.next_power_of_2(hd),
             )
-            k_update = _compile_kernel(dev, _paged_kv_update_kernel, sig_u, consts_u, 2, 3)
+            k_update = _compile_kernel(dev, _paged_kv_update_kernel, sig_u, consts_u, 2, 3,
+                                       pointer_range_32 = self._pointer_range_32())
 
         # Static intermediates, shared between layers with the same shapes on the same device
         R = bsz * q_len
@@ -405,39 +629,40 @@ class BCAttn:
         if self.gate_mode == 2:
             # Full gate: one (2, R, n) buffer; q is its first slice so the fused q+g mgemm can
             # write both halves in one pass
-            gate_a = g_tensor_cache.get(dev, (2, R, qh * hd), torch.half, "bca_qg")
+            gate_a = self._static("bca_qg", (2, R, qh * hd), torch.half)
+            if (qh * hd) % 8 == 0:
+                assert gate_a[1].data_ptr() % 16 == 0, "BC_Attention: gate slice must be 16-byte aligned"
             q = gate_a[0].view(bsz, q_len, qh, hd)
         else:
-            q = g_tensor_cache.get(dev, (bsz, q_len, qh, hd), torch.half, "bca_q")
+            q = self._static("bca_q", (bsz, q_len, qh, hd), torch.half)
             if self.gate_mode == 1:
                 # Headwise gate: one fp16 value per head
-                gate_a = g_tensor_cache.get(dev, (R, qh), torch.half, "bca_gh")
+                gate_a = self._static("bca_gh", (R, qh), torch.half)
             elif self.gate_mode == 3:
-                gate_a = g_tensor_cache.get(dev, (R, 2 * qh * hd), torch.half, "bca_qgi")
-                gate_b = g_tensor_cache.get(dev, (R, qh * hd), torch.half, "bca_g")
-        kv = g_tensor_cache.get(dev, (2, R, kvh * hd), torch.half, "bca_kv")
+                gate_a = self._static("bca_qgi", (R, 2 * qh * hd), torch.half)
+                gate_b = self._static("bca_g", (R, qh * hd), torch.half)
+        kv = self._static("bca_kv", (2, R, kvh * hd), torch.half)
+        if not self.quant:
+            assert kv[0].data_ptr() % 16 == 0, "BC_Attention: k slice must be 16-byte aligned"
+            if hd % 8 == 0:
+                assert kv[1].data_ptr() % 16 == 0, "BC_Attention: v slice must be 16-byte aligned"
         # Attention output in o_proj's input layout: v_head_dim lanes per head (the combine
         # kernel drops the padded V lanes of an asymmetric module)
-        o = g_tensor_cache.get(dev, (bsz, q_len, qh, self.v_head_dim), torch.half, "bca_o")
-        # Regime-1 slots never launch the dense split/combine; their partials are sized by the
-        # sparse kernels in _configure_qsa (same bucketed tags, so the footprint is the max)
-        pn_o = programs * splits_cap * block_rows * hd_pad
-        pn_ml = programs * splits_cap * block_rows * 2
-        if regime == 1:
-            pn_o, pn_ml = self._qsa_partial_sizes(bsz * q_len)
-        partial_o = g_tensor_cache.get_bucketed(dev, pn_o, torch.float, "bca_po")
-        partial_ml = g_tensor_cache.get_bucketed(dev, pn_ml, torch.float, "bca_ml")
+        o = self._static("bca_o", (bsz, q_len, qh, self.v_head_dim), torch.half)
+        pn_o, pn_ml = self._partial_sizes(bsz, q_len, regime)
+        partial_o = self._bucketed("bca_po", pn_o, torch.float)
+        partial_ml = self._bucketed("bca_ml", pn_ml, torch.float)
 
         # Padded hidden dim: zero-padded input staging and padded o_proj output. The pad columns
         # of xp are zeroed here and never written afterwards (the graph copies only the exact
-        # hidden width into it). An fp16 gate also stages the input (static operand for the
-        # captured cublas node), without the padded output
+        # hidden width into it). An fp16 gate or DSAIndexer also stages the input (static operand
+        # for captured cublas nodes), without the padded output
         xp, yp = None, None
-        if self.hidden_padded != self.hidden_size or self.g_weight is not None:
-            xp = g_tensor_cache.get(dev, (R, self.hidden_padded), torch.half, "bca_xp")
+        if self.hidden_padded != self.hidden_size or self.g_weight is not None or self.qsa_dsa:
+            xp = self._static("bca_xp", (R, self.hidden_padded), torch.half)
             xp.zero_()
         if self.hidden_padded != self.hidden_size:
-            yp = g_tensor_cache.get(dev, (R, self.hidden_padded), self.o_dtype or torch.half, "bca_yp")
+            yp = self._static("bca_yp", (R, self.hidden_padded), self.o_dtype or torch.half)
 
         self.bc.configure_slot(
             bsz, q_len, regime,
@@ -450,6 +675,21 @@ class BCAttn:
 
         if self.qsa:
             self._configure_qsa(bsz, q_len, regime)
+        if self.hot is not None and self._hot_serves(bsz, q_len, regime):
+            self._configure_hot(bsz, q_len, regime)
+
+        if self.kv_conv or self.per_query:
+            kvc = dyn = rel_st = rel = qsinks = None
+            if self.kv_conv:
+                kc = self.module.k_conv
+                kvc = g_tensor_cache.get(dev, (2, R, kvh * hd), torch.half, "bca_kvc")
+                if kc.dynamic:
+                    dyn = g_tensor_cache.get(dev, (2, R, kc.num_heads * kc.kernel_size), torch.float, "bca_dyn")
+            if self.per_query:
+                rb = self.module.rel_bias
+                rel_st = g_tensor_cache.get(dev, (R, qh * rb.d_rel), torch.half, "bca_relst")
+                qsinks = g_tensor_cache.get(dev, (R, qh), torch.float, "bca_qsinks")
+            self.bc.configure_slot_extras(bsz, q_len, regime, kvc, dyn, rel_st, rel, qsinks)
 
     # ---- QSA -----------------------------------------------------------------------------------
 
@@ -481,122 +721,200 @@ class BCAttn:
     def _configure_qsa(self, bsz: int, q_len: int, regime: int):
         import triton
         from .mla_triton import _mla_plane_update_kernel
-        from .dsa_triton import _dsa_indexer_fewq_kernel, _dsa_pool_expand_kernel
+        from .dsa_triton import _dsa_indexer_fewq_kernel, _dsa_pool_expand_kernel, fewq_grid_y
         from .qsa_triton import (
             _qsa_stage_kernel,
             _qsa_pool_update_kernel,
+            _qsa_prep_kernel,
             _qsa_sparse_split_kernel,
+            _dsa_layernorm_kernel,
         )
-        from .triton_paged import _paged_attn_decode_combine_kernel, combine_subtiles
+        from .triton_paged import _paged_attn_decode_combine_kernel, _paged_attn_decode_combine_kernel_pq, combine_subtiles
 
         dev = self.device
         idx = self.qsa_idx
         Hi, Di, cr = idx.n_heads, idx.head_dim, idx.compress_ratio
         R = bsz * q_len
-        rope = self.module.rope
-        # The rotary width (sin/cos table width): the C++ side narrows the query rope view to
-        # it and the pool kernel rotates its leading segment
-        rotate_dims = 2 * rope.inv_freq.numel()
 
         def sbuf(tag, *shape, dtype = torch.half):
-            n = 1
-            for sh in shape: n *= sh
-            return g_tensor_cache.get_bucketed(dev, n, dtype, tag).view(*shape)
+            return self._bucketed(tag, math.prod(shape), dtype).view(*shape)
 
-        qk = sbuf("bca_qsa_qk", R, (Hi + 1) * Di)
-        q = sbuf("bca_qsa_q", R, Hi, Di)
-        kraw = sbuf("bca_qsa_kraw", R, Di)
+        pr32 = self._pointer_range_32()
+        dsa_qin = dsa_knorm = None
+        k_dsa_q_norm = k_dsa_k_norm = None
+        if self.qsa_dsa:
+            rotate_dims = 0
+            qk = torch.empty((0,), dtype = torch.half, device = dev)
+            q = sbuf("bca_qsa_q", R, Hi, Di)
+            kraw = sbuf("bca_qsa_kraw", R, Di)
+            dsa_knorm = sbuf("bca_dsa_knorm", R, Di)
+            ln_sig = {
+                "x_ptr": "*fp16:16", "w_ptr": "*fp16:16", "b_ptr": "*fp16:16",
+                "y_ptr": "*fp16:16", "R": "i32",
+            } | {n: "constexpr" for n in ("eps", "D", "BLOCK_D", "HAS_BIAS")}
+            k_dsa_k_norm = _compile_kernel(
+                dev, _dsa_layernorm_kernel, ln_sig,
+                dict(eps = float(idx.k_norm.layernorm_eps), D = Di,
+                     BLOCK_D = min(4096, triton.next_power_of_2(Di)),
+                     HAS_BIAS = 1 if idx.k_norm.bias is not None else 0),
+                2 if Di <= 256 else 4, 1, pointer_range_32 = ROCM,
+            )
+            k_stage = None
+            k_raw_append = _compile_kernel(dev, _mla_plane_update_kernel,
+                {"rows_new": "*fp16:16", "plane_cache": "*fp16:16", "block_table": "*i32:16",
+                 "cache_seqlens": "*i32", "num_pages_per_seq": "i32", "append_len": "i32"}
+                | {n: "constexpr" for n in ("page_size", "D", "DST_D", "DST_OFF")},
+                dict(page_size = PAGE_SIZE, D = Di, DST_D = 0, DST_OFF = 0), 2, 2, pointer_range_32 = pr32)
+            k_pool_update = None
+            if regime == 1:
+                dsa_qin = sbuf("bca_dsa_qin", R, self.hidden_size)
+                k_dsa_q_norm = _compile_kernel(
+                    dev, _dsa_layernorm_kernel, ln_sig,
+                    dict(eps = float(idx.q_input_norm.layernorm_eps), D = self.hidden_size,
+                         BLOCK_D = min(4096, triton.next_power_of_2(self.hidden_size)),
+                         HAS_BIAS = 1 if idx.q_input_norm.bias is not None else 0),
+                    8 if self.hidden_size >= 1024 else 4, 1, pointer_range_32 = ROCM,
+                )
+        else:
+            rope = self.module.rope
+            # The rotary width (sin/cos table width): the C++ side narrows the query rope view to
+            # it and the pool kernel rotates its leading segment
+            rotate_dims = 2 * rope.inv_freq.numel()
 
-        k_stage = _compile_kernel(dev, _qsa_stage_kernel,
-            {"qk": "*fp16", "q_norm_w": "*fp16", "q_out": "*fp16", "k_out": "*fp16", "R": "i32"}
-            | {n: "constexpr" for n in ("eps", "H_i", "D")},
-            dict(eps = float(idx.q_layernorm.rms_norm_eps), H_i = Hi, D = Di), 2, 1)
+            qk = sbuf("bca_qsa_qk", R, (Hi + 1) * Di)
+            q = sbuf("bca_qsa_q", R, Hi, Di)
+            kraw = sbuf("bca_qsa_kraw", R, Di)
 
-        k_raw_append = _compile_kernel(dev, _mla_plane_update_kernel,
-            {"rows_new": "*fp16", "plane_cache": "*fp16", "block_table": "*i32",
-             "cache_seqlens": "*i32", "num_pages_per_seq": "i32", "append_len": "i32"}
-            | {n: "constexpr" for n in ("page_size", "D", "DST_D", "DST_OFF")},
-            dict(page_size = PAGE_SIZE, D = Di, DST_D = 0, DST_OFF = 0), 2, 2)
+            fuse_prep = (
+                os.environ.get("EXL3_QSA_FUSE_PREP", "1") != "0" and
+                int(rope.rope_settings.rope_style) == 2
+            )
+            if fuse_prep:
+                k_stage = _compile_kernel(dev, _qsa_prep_kernel,
+                    {"qk": "*fp16:16", "q_norm_w": "*fp16:16", "k_norm_w": "*fp16:16",
+                     "q_out": "*fp16:16", "raw_plane": "*fp16:16", "pool_plane": "*fp16:16",
+                     "inv_freq": "*fp32:16", "block_table": "*i32:16", "cache_seqlens": "*i32",
+                     "num_pages_per_row": "i32"}
+                    | {n: "constexpr" for n in (
+                        "page_size", "P", "H_i", "D", "ROPE_R", "attn_factor",
+                        "q_eps", "k_eps", "Q_LEN", "HAS_Q")},
+                    dict(page_size = PAGE_SIZE, P = cr, H_i = Hi, D = Di, ROPE_R = rotate_dims,
+                         attn_factor = float(rope.attn_factor),
+                         q_eps = float(idx.q_layernorm.rms_norm_eps),
+                         k_eps = float(idx.k_layernorm.rms_norm_eps),
+                         Q_LEN = q_len, HAS_Q = (regime == 1)),
+                    2, 1, pointer_range_32 = pr32)
+                k_raw_append = None
+                k_pool_update = None
+            else:
+                k_stage = _compile_kernel(dev, _qsa_stage_kernel,
+                    {"qk": "*fp16:16", "q_norm_w": "*fp16:16", "q_out": "*fp16:16", "k_out": "*fp16:16", "R": "i32"}
+                    | {n: "constexpr" for n in ("eps", "H_i", "D")},
+                    dict(eps = float(idx.q_layernorm.rms_norm_eps), H_i = Hi, D = Di), 2, 1, pointer_range_32 = ROCM)
 
-        k_pool_update = _compile_kernel(dev, _qsa_pool_update_kernel,
-            {"raw_plane": "*fp16", "pool_plane": "*fp16", "k_norm_w": "*fp16",
-             "inv_freq": "*fp32", "block_table": "*i32", "cache_seqlens": "*i32",
-             "num_pages_per_row": "i32", "append_len": "i32"}
-            | {n: "constexpr" for n in (
-                "page_size", "P", "D", "ROPE_R", "attn_factor", "eps", "MAXPOOLS")},
-            dict(page_size = PAGE_SIZE, P = cr, D = Di, ROPE_R = rotate_dims,
-                 attn_factor = float(rope.attn_factor),
-                 eps = float(idx.k_layernorm.rms_norm_eps), MAXPOOLS = q_len // cr + 1), 2, 1)
+                k_raw_append = _compile_kernel(dev, _mla_plane_update_kernel,
+                    {"rows_new": "*fp16:16", "plane_cache": "*fp16:16", "block_table": "*i32:16",
+                     "cache_seqlens": "*i32", "num_pages_per_seq": "i32", "append_len": "i32"}
+                    | {n: "constexpr" for n in ("page_size", "D", "DST_D", "DST_OFF")},
+                    dict(page_size = PAGE_SIZE, D = Di, DST_D = 0, DST_OFF = 0), 2, 2, pointer_range_32 = pr32)
 
-        wts = scores = pool_idx = indices = None
+                k_pool_update = _compile_kernel(dev, _qsa_pool_update_kernel,
+                    {"raw_plane": "*fp16:16", "pool_plane": "*fp16:16", "k_norm_w": "*fp16:16",
+                     "inv_freq": "*fp32:16", "block_table": "*i32:16", "cache_seqlens": "*i32",
+                     "num_pages_per_row": "i32", "append_len": "i32"}
+                    | {n: "constexpr" for n in (
+                        "page_size", "P", "D", "ROPE_R", "attn_factor", "eps", "MAXPOOLS")},
+                    dict(page_size = PAGE_SIZE, P = cr, D = Di, ROPE_R = rotate_dims,
+                         attn_factor = float(rope.attn_factor),
+                         eps = float(idx.k_layernorm.rms_norm_eps), MAXPOOLS = q_len // cr + 1), 2, 1,
+                    pointer_range_32 = pr32)
+
+        wts = scores = pool_idx = indices = dsa_arr = None
         k_fewq = k_expand = k_sp_split = k_sp_combine = None
         fewq_gy = splits = split_len = programs = 0
         if regime == 1:
+            mr = 1 if bsz > 1 else 0
+            bnd_t = "*i32:16" if mr else "i32"
+            if mr:
+                dsa_arr = g_tensor_cache.get(dev, (2, DECODE_MAX_BSZ), torch.int32, "bca_qsa_arr")
             k_pad, kp_pool, block_h, h_blocks, programs, block_n, splits, split_len = \
                 self._qsa_sparse_geometry(R)
             wts = sbuf("bca_qsa_wts", R, Hi)
-            wts.fill_(1.0)
+            if not self.qsa_dsa:
+                wts.fill_(1.0)
             cap = self.qsa_layer.pooled.shape[0] * self.qsa_layer.pooled.shape[1]
             s_max = -(-cap // 128) * 128
-            scores = sbuf("bca_qsa_scores", R, s_max)
+            scores = sbuf("bca_qsa_scores", R, s_max, dtype = idx.SCORE_DTYPE)
             # The scoring kernel writes only [0, T); the graphed warmup top-k scans the full
             # static width, so the tail must hold -inf from this one-time fill (the captured
             # graph patches the top-k scan width to T afterwards; eager calls narrow it to T)
             scores.fill_(-float("inf"))
             pool_idx = sbuf("bca_qsa_pool_idx", R, kp_pool, dtype = torch.int32)
-            indices = sbuf("bca_qsa_indices", R, k_pad, dtype = torch.int32)
+            indices = None if self.qsa_dsa else sbuf("bca_qsa_indices", R, k_pad, dtype = torch.int32)
 
             k_fewq = _compile_kernel(dev, _dsa_indexer_fewq_kernel,
                 {"q_idx": "*fp16:16", "w": "*fp16:16", "k_idx": "*fp16:16",
-                 "scores": "*fp16:16", "T": "i32", "R": "i32", "q_pos0": "i32",
-                 "bound_max": "i32", "block_table": "*i32:16", "num_pages_per_row": "i32"}
+                 "scores": "*fp32:16" if idx.SCORE_DTYPE == torch.float else "*fp16:16",
+                 "T": bnd_t, "R": "i32", "q_pos0": bnd_t,
+                 "bound_max": bnd_t, "block_table": "*i32:16", "num_pages_per_row": "i32"}
                 | {n: "constexpr" for n in (
                     "H_i", "H_pad", "D_i", "S_stride", "compress_rate", "scale", "BLOCK_N",
                     "SEQ", "MULTIROW", "EPP", "DEBUG_BOUNDS", "DEBUG_PAGES")},
                 dict(H_i = Hi, H_pad = max(16, 1 << (Hi - 1).bit_length()), D_i = Di,
                      S_stride = s_max, compress_rate = cr, scale = float(idx.scale),
-                     BLOCK_N = 128, SEQ = q_len, MULTIROW = 0, EPP = PAGE_SIZE // cr,
-                     DEBUG_BOUNDS = 0, DEBUG_PAGES = 0), 8, 2)
-            fewq_gy = s_max // 128
+                     BLOCK_N = 128, SEQ = q_len, MULTIROW = mr, EPP = PAGE_SIZE // cr,
+                     DEBUG_BOUNDS = 0, DEBUG_PAGES = 0), 8, 2, pointer_range_32 = pr32)
+            fewq_gy = fewq_grid_y(dev, R, s_max // 128)
 
-            k_expand = _compile_kernel(dev, _dsa_pool_expand_kernel,
-                {"pool_idx": "*i32", "out": "*i32", "q_pos0": "i32"}
-                | {n: "constexpr" for n in (
-                    "P", "SEL", "K_pad", "KP_pool", "TAIL", "SEQ", "MULTIROW", "BLOCK")},
-                dict(P = cr, SEL = idx.block_topk, K_pad = k_pad, KP_pool = kp_pool,
-                     TAIL = 1, SEQ = q_len, MULTIROW = 0, BLOCK = 256), 4, 1)
+            if not self.qsa_dsa:
+                k_expand = _compile_kernel(dev, _dsa_pool_expand_kernel,
+                    {"pool_idx": "*i32:16", "out": "*i32:16", "q_pos0": bnd_t}
+                    | {n: "constexpr" for n in (
+                        "P", "SEL", "K_pad", "KP_pool", "TAIL", "SEQ", "MULTIROW", "BLOCK")},
+                    dict(P = cr, SEL = idx.block_topk, K_pad = k_pad, KP_pool = kp_pool,
+                         TAIL = 1, SEQ = q_len, MULTIROW = mr, BLOCK = 256), 4, 1, pointer_range_32 = ROCM)
 
             # Quantized K/V: the gather reads the packed pages through the shared QC
             # loaders (scales + H32 appended to the runtime args, same as the dense slots)
-            ct = "*i32" if self.quant else "*fp16"
+            ct = "*i32:16" if self.quant else "*fp16:16"
             k_sp_split = _compile_kernel(dev, _qsa_sparse_split_kernel,
-                {"q": "*fp16", "k_cache": ct, "v_cache": ct, "block_table": "*i32",
-                 "indices": "*i32", "partial_o": "*fp32", "partial_ml": "*fp32",
+                {"q": "*fp16:16", "k_cache": ct, "v_cache": ct, "block_table": "*i32:16",
+                 "indices": "*i32:16", "partial_o": "*fp32:16", "partial_ml": "*fp32:16",
                  "k_len": "i32", "num_pages_per_seq": "i32", "num_splits": "i32",
-                 "split_len": "i32", "k_scales": "*fp16", "v_scales": "*fp16", "h32": "*fp16"}
+                 "split_len": "i32", "k_scales": "*fp16:16", "v_scales": "*fp16:16", "h32": "*fp16:16"}
                 | {n: "constexpr" for n in (
                     "n_q_heads", "n_kv_heads", "page_size", "head_dim", "K_pad", "scale",
-                    "BLOCK_H", "BLOCK_N", "PAGED", "QCK", "QCV")},
+                    "BLOCK_H", "BLOCK_N", "PAGED", "QCK", "QCV", "FINAL", "SEQ")},
                 dict(n_q_heads = self.num_q_heads, n_kv_heads = self.num_kv_heads,
-                     page_size = PAGE_SIZE, head_dim = self.head_dim, K_pad = k_pad,
+                     page_size = PAGE_SIZE if self.hot is None else self.hot.block,
+                     head_dim = self.head_dim, K_pad = k_pad,
                      scale = float(self.sm_scale), BLOCK_H = block_h, BLOCK_N = block_n,
-                     PAGED = 1, QCK = self.k_bits, QCV = self.v_bits),
-                _SPLIT_WARPS, _SPLIT_STAGES, pointer_range_32 = self._pointer_range_32())
+                     PAGED = 1, QCK = self.k_bits, QCV = self.v_bits, FINAL = False, SEQ = q_len),
+                _SPLIT_WARPS, _SPLIT_STAGES, pointer_range_32 = pr32)
 
             sp_rows_sub, sp_d_sub = combine_subtiles(block_h, self.head_dim)
-            k_sp_combine = _compile_kernel(dev, _paged_attn_decode_combine_kernel,
-                {"partial_o": "*fp32", "partial_ml": "*fp32", "out": "*fp16", "h32": "*fp16",
-                 "num_splits": "i32", "sinks": "*fp32"}
-                | {n: "constexpr" for n in (
-                    "QCV", "HAS_SINKS", "q_len", "n_q_heads", "n_kv_heads", "head_dim", "HD_PAD", "V_DIM",
-                    "BLOCK_ROWS", "ROWS_SUB", "D_SUB")},
-                # q_len 1: the sparse gather treats every query row as a batch (programs =
-                # R * kv_heads * h_blocks), so the combine's output row is the batch index
-                # alone -- compiling the true q_len here would scatter row r to row r * q_len
-                dict(QCV = self.v_bits, HAS_SINKS = False, q_len = 1,
-                     n_q_heads = self.num_q_heads, n_kv_heads = self.num_kv_heads,
-                     head_dim = self.head_dim, HD_PAD = self.head_dim, V_DIM = self.v_head_dim,
-                     BLOCK_ROWS = block_h, ROWS_SUB = sp_rows_sub, D_SUB = sp_d_sub), 4, 1)
+            sp_sig_c = {
+                "partial_o": "*fp32:16", "partial_ml": "*fp32:16", "out": "*fp16:16", "h32": "*fp16:16",
+                "num_splits": "i32", "sinks": "*fp32",
+            } | {n: "constexpr" for n in (
+                "QCV", "HAS_SINKS", "q_len", "n_q_heads", "n_kv_heads", "head_dim", "HD_PAD", "V_DIM",
+                "BLOCK_ROWS", "ROWS_SUB", "D_SUB")}
+            # q_len 1: the sparse gather treats every query row as a batch (programs =
+            # R * kv_heads * h_blocks), so the combine's output row is the batch index
+            # alone -- compiling the true q_len here would scatter row r to row r * q_len
+            sp_consts_c = dict(
+                QCV = self.v_bits, HAS_SINKS = False, q_len = 1,
+                n_q_heads = self.num_q_heads, n_kv_heads = self.num_kv_heads,
+                head_dim = self.head_dim, HD_PAD = self.head_dim, V_DIM = self.v_head_dim,
+                BLOCK_ROWS = block_h, ROWS_SUB = sp_rows_sub, D_SUB = sp_d_sub,
+            )
+            sp_combine_kernel = _paged_attn_decode_combine_kernel
+            if self.gate_mode in (2, 3):
+                sp_combine_kernel = _paged_attn_decode_combine_kernel_pq
+                gate_t = "*fp16:16" if (self.num_q_heads * self.head_dim) % 8 == 0 else "*fp16"
+                sp_sig_c = sp_sig_c | {"SINK_ROWS": "constexpr", "gate": gate_t, "HAS_GATE": "constexpr"}
+                sp_consts_c = sp_consts_c | dict(SINK_ROWS = False, HAS_GATE = True)
+            k_sp_combine = _compile_kernel(dev, sp_combine_kernel, sp_sig_c, sp_consts_c, 4, 1, pointer_range_32 = ROCM)
             k_sp_combine.grid_y = (block_h // sp_rows_sub) * (self.head_dim // sp_d_sub)
 
         self.bc.configure_slot_qsa(
@@ -607,7 +925,35 @@ class BCAttn:
             wts, scores, pool_idx, indices,
             k_fewq, k_expand, k_sp_split, k_sp_combine,
             fewq_gy, splits, split_len, programs,
+            dsa_arr,
+            dsa_qin, dsa_knorm, k_dsa_q_norm, k_dsa_k_norm,
         )
+
+    # ---- Hot block cache (sysmem-offloaded QSA layer) ------------------------------------------
+
+    def _hot_entries(self, bsz: int, q_len: int, regime: int) -> int:
+        from .qsa_hot import step_entries
+        return step_entries(bsz, q_len, regime == 1, self.qsa_threshold, self.qsa_kp_pool, self.hot.block)
+
+    def _hot_serves(self, bsz: int, q_len: int, regime: int) -> bool:
+        return bsz <= self.hot_vbt.shape[0] and 2 * self._hot_entries(bsz, q_len, regime) <= self.hot.num_slots
+
+    def _configure_hot(self, bsz: int, q_len: int, regime: int):
+        from .qsa_hot import (
+            _qsa_hot_claim_kernel, _qsa_hot_fill_kernel, _qsa_hot_map_kernel,
+            CLAIM_SIG, FILL_SIG, MAP_SIG, CLAIM_WARPS, FILL_WARPS,
+            entry_consts, fill_consts, map_consts, entry_grid,
+        )
+        dev, hot, kp = self.device, self.hot, self.qsa_kp_pool
+        sparse = regime == 1
+        k_claim = _compile_kernel(dev, _qsa_hot_claim_kernel, CLAIM_SIG,
+                                  entry_consts(hot, bsz, q_len, sparse, kp), CLAIM_WARPS, 1)
+        k_fill = _compile_kernel(dev, _qsa_hot_fill_kernel, FILL_SIG, fill_consts(hot), FILL_WARPS, 1)
+        k_map = _compile_kernel(dev, _qsa_hot_map_kernel, MAP_SIG,
+                                map_consts(hot, bsz, q_len, sparse, kp, self.hot_vbt.shape[1]), CLAIM_WARPS, 1)
+        gx, gy = entry_grid(bsz, q_len, sparse, self.qsa_threshold, kp, hot.block)
+        fill_programs = min(self._hot_entries(bsz, q_len, regime), hot.num_slots)
+        self.bc.configure_slot_hot(bsz, q_len, regime, k_claim, k_fill, k_map, gx, gy, fill_programs)
 
     def step(
         self,
@@ -620,6 +966,13 @@ class BCAttn:
         inv_freq: torch.Tensor | None,
         causal: bool = True,
         host_seqlens: torch.Tensor | None = None,
+        xk: torch.Tensor | None = None,
+        xv: torch.Tensor | None = None,
+        conv_state: torch.Tensor | None = None,
+        conv_slots: torch.Tensor | None = None,
+        conv_mode: int = 0,
+        clip_positions: torch.Tensor | None = None,
+        use_lora: bool = True,
     ) -> torch.Tensor | None:
         bsz, q_len, _ = x.shape
 
@@ -631,14 +984,22 @@ class BCAttn:
             assert host_seqlens is not None, "BC_Attention: QSA step requires host seqlens"
             t_total = int(host_seqlens.max().item()) + q_len
             if t_total > self.qsa_threshold:
-                # sparse slots are single-job; every query row of the chunk gets its own
-                # selection (MTP-verify shapes included)
-                if bsz > 1 or not causal:
+                if not causal or position_ids is not None:
                     return None
                 regime = 1
-                # The generator usually passes positions as a tensor and leaves the scalar at
-                # 0; the scoring/expansion bounds consume the scalar
-                position = int(host_seqlens[0].item())
+                if bsz == 1:
+                    # The generator usually passes positions as a tensor and leaves the scalar at
+                    # 0; the single-job scoring/expansion bounds consume the scalar
+                    position = int(host_seqlens[0].item())
+        if self.kv_conv:
+            # The conv mode picks the convolution kernel, so each mode has its own slots
+            regime = conv_mode
+        elif not causal and regime == 0:
+            # Dedicated non-causal dense slot so bidirectional drafting (SoloSpec) and causal
+            # verification at the same (bsz, q_len) keep separate captured graphs without thrashing
+            regime = 2
+        if self.hot is not None and not self._hot_serves(bsz, q_len, regime):
+            return None
 
         # The captured graph freezes the inv_freq table geometry (table flag, stride, partial
         # head dim) and the causality of the attention kernels, so either changing means
@@ -660,18 +1021,42 @@ class BCAttn:
             "BC_Attention: block_table must be 16-byte aligned (pass a whole tensor, not a sliced view)"
         y = torch.empty((bsz, q_len, self.hidden_size), dtype = self.o_dtype, device = x.device)
         self.bc.run(bsz, q_len, x, y, cache_seqlens, block_table, position, positions,
-                    position_ids, inv_freq, regime, t_total)
+                    position_ids, inv_freq, regime, t_total, xk, xv, conv_state, conv_slots, clip_positions,
+                    use_lora = use_lora)
         return y
 
 
 def _qsa_module_eligible(m):
-    """QSA-indexer requirements (Qwen3.8-Flash-Next). A module WITH an indexer must be fully
-    armable or the BC path declines outright: an unarmed graph would let the key planes go
-    stale under dense decode and poison later sparse selection."""
+    """QSA/DSA-indexer requirements (Qwen3.8-Flash-Next QSAIndexer and NemoChonk DSAIndexer).
+    A module WITH an indexer must be fully armable or the BC path declines outright: an unarmed
+    graph would let the key planes go stale under dense decode and poison later sparse selection."""
+    from ..qsa_indexer import DSAIndexer
     idx = getattr(m, "qsa_indexer", None)
     if idx is None:
         return True
-    p = idx.index_qk_proj
+    common_ok = (
+        _is_pow2(idx.head_dim) and
+        PAGE_SIZE % idx.compress_ratio == 0 and
+        # The gathered sparse kernels support none of these
+        (m.sliding_window is None or m.sliding_window < 0) and not m.logit_softcapping and
+        getattr(m, "sinks", None) is None
+    )
+    if not common_ok:
+        return False
+    if isinstance(idx, DSAIndexer):
+        return (
+            m.rope is None and
+            idx.compress_ratio == 1 and
+            m.hidden_size == m.q_proj.in_features and
+            m.hidden_size % 8 == 0 and
+            idx.head_dim % 8 == 0 and
+            idx.q_input_norm.weight is not None and
+            idx.k_norm.weight is not None and
+            BCAttn._fp16_gate_weight(idx.wq_b) is not None and
+            BCAttn._fp16_gate_weight(idx.wk) is not None and
+            BCAttn._fp16_gate_weight(idx.weights_proj) is not None
+        )
+    p = getattr(idx, "index_qk_proj", None)
     # The rotary width is the sin/cos table width, 2 * len(inv_freq) (rope_settings.rotate_dims
     # is the rotation-section count, not a width)
     rd = 2 * m.rope.inv_freq.numel() if (m.rope is not None and m.rope.inv_freq is not None) else 0
@@ -683,27 +1068,91 @@ def _qsa_module_eligible(m):
             (idx.n_heads + 1) * idx.head_dim and
         idx.q_layernorm.weight is not None and idx.k_layernorm.weight is not None and
         idx.q_layernorm.constant_bias == 1.0 and idx.k_layernorm.constant_bias == 1.0 and
-        _is_pow2(idx.head_dim) and
         # The pool-update kernel splits rows into (rope lo, rope hi, pass) segments, each a
         # power-of-two tl.arange
         rd % 2 == 0 and 2 <= rd <= idx.head_dim and _is_pow2(rd // 2) and
         (idx.head_dim == rd or _is_pow2(idx.head_dim - rd)) and
-        m.rope.rope_settings.rotate_dims == 1 and
-        PAGE_SIZE % idx.compress_ratio == 0 and
-        # The gathered sparse kernels support none of these
-        (m.sliding_window is None or m.sliding_window < 0) and not m.logit_softcapping and
-        getattr(m, "sinks", None) is None
+        m.rope.rope_settings.rotate_dims == 1
     )
 
 
-def _module_eligible(m):
+def _sink_weights(m):
+    """Projected sinks (sink_proj): fp32 (q heads, hidden) weight and bias for the graph's row projection, one
+    copy per module (kept in its bc_attn dict, which unload clears)"""
+    w = m.bc_attn.get("sink_weights")
+    if w is None:
+        inner = m.sink_proj.inner
+        n = m.num_q_heads
+        w = m.bc_attn["sink_weights"] = (
+            inner.weight[:, :n].T.float().contiguous(),
+            inner.bias[..., :n].reshape(-1).float().contiguous() if inner.bias is not None else None,
+        )
+    return w
+
+
+def split_form(x: torch.Tensor, xk: torch.Tensor, xv: torch.Tensor) -> str:
+    """The form of separate query, key and value inputs, by which graph instances are keyed: "stacked" for three
+    consecutive slabs of one tensor (as a residual site hands over its mixes), which go through the sliced
+    projection bundle, else "split". Same test as BC_Attention's"""
+    n, sz = x.numel(), x.element_size()
+    px = x.data_ptr()
+    base = px - x.storage_offset() * sz
+    stacked = (
+        xk.numel() == n and xv.numel() == n and
+        xk.data_ptr() == px + n * sz and xv.data_ptr() == px + 2 * n * sz and
+        xk.data_ptr() - xk.storage_offset() * sz == base and xv.data_ptr() - xv.storage_offset() * sz == base
+    )
+    return "stacked" if stacked else "split"
+
+
+def _inkling_stages_eligible(m, split_inputs: bool):
+    """Requirements of the Inkling2-family stage groups: head clips, key / value convolutions, per-query
+    logit terms, and separate query / key / value inputs"""
+    from ..rel_bias import HeadClip
+    from ..short_conv import CausalConv
+    kc, vc = getattr(m, "k_conv", None), getattr(m, "v_conv", None)
+    rb, sp = getattr(m, "rel_bias", None), getattr(m, "sink_proj", None)
+    clip = isinstance(m.q_norm, HeadClip)
+    plain = kc is None and rb is None and sp is None and not clip
+    if plain:
+        return not split_inputs
+    return (
+        # Clips take the place of the head norms and the rope stage they would run in
+        (not clip or (isinstance(m.k_norm, HeadClip) and m.rope is None)) and
+        (kc is None or (
+            isinstance(kc, CausalConv) and isinstance(vc, CausalConv) and kc.weight is not None and
+            kc.dynamic == vc.dynamic and kc.kernel_size == vc.kernel_size <= _CONV_MAX_K and
+            kc.num_heads == vc.num_heads and not getattr(m, "use_k_as_v", False)
+        )) and
+        # The per-query kernels take the bias table and the sinks together
+        (rb is None) == (sp is None) and
+        (rb is None or (
+            getattr(m, "sinks", None) is None and getattr(m, "qsa_indexer", None) is None and
+            rb.proj.quant_type == "exl3" and rb.proj.inner.bc is not None and rb.proj.inner.bias is None and
+            rb.proj.in_features == m.hidden_size and rb.proj.out_features == m.num_q_heads * rb.d_rel and
+            rb.d_rel <= 128 and rb.bank_rev is not None and
+            sp.quant_type == "fp16" and sp.inner.weight.dtype == torch.half and sp.in_features == m.hidden_size
+        )) and
+        # Separate inputs go to separate projections, unpadded and unstaged
+        (not split_inputs or (
+            m.q_proj.in_features == m.hidden_size and
+            all(p is not None and p.quant_type == "exl3" and p.inner.bc is not None for p in (m.k_proj, m.v_proj)) and
+            (m.g_proj is None or BCAttn._fp16_gate_weight(m.g_proj) is None)
+        ))
+    )
+
+
+def _module_eligible(m, split_inputs: bool = False):
     """Module-level requirements shared by the global-attention and SWA builders."""
+    from ..rel_bias import HeadClip
+    clip = isinstance(m.q_norm, HeadClip)
     return (
         bc_attn_enable and
         _qsa_module_eligible(m) and
+        _inkling_stages_eligible(m, split_inputs) and
         # NoPE is supported (the rope stage is skipped), but the head norms run inside the rope
         # kernel, so a norm-only module without rope has nowhere to apply them
-        (m.rope is not None or m.q_norm is None) and
+        (m.rope is not None or m.q_norm is None or clip) and
         # Gates: interleaved, full and headwise are all graphed; the headwise (always-fp16)
         # projection runs as a captured cublas gemm over the statically staged input, so it
         # needs a weight that passes the fp16-gate checks
@@ -723,7 +1172,7 @@ def _module_eligible(m):
         # handle is resolved before bc_attn_step) and the output all-reduce runs after the captured
         # block returns. Span-heads norms stay declined (cross-rank norm inside the block)
         not getattr(m, "tp_span_heads_norm", False) and
-        (m.q_norm is None or m.q_norm_tensor is not None) and
+        (m.q_norm is None or m.q_norm_tensor is not None or clip) and
         # Non-power-of-two head dims run zero-padded to the next power of two in the graph
         # kernels; quantized caches need 32-value groups
         m.head_dim <= 512 and m.head_dim % 8 == 0 and
@@ -747,14 +1196,35 @@ def _module_eligible(m):
     )
 
 
-def build_bc_swa(module, layer_state):
+def step_extras(m, params: dict, bsz: int, seqlen: int) -> dict | None:
+    """Per-call arguments of the Inkling2-family stages for BCAttn.step: the layer's conv tails, the batch's
+    slots in them and the conv mode, and the query positions for log position scales. None when the step
+    cannot take the graph path (convolutions without recurrent states)."""
+    a = {}
+    if getattr(m, "k_conv", None) is not None:
+        rsg = params.get("recurrent_states")
+        if not rsg or rsg[0].exported:
+            return None
+        a["conv_state"] = rsg[0].cache.get_recurrent_layer((m.layer_idx, params.get("layer_instance") or 0)).tails.buf
+        a["conv_slots"] = get_for_device(params, "recurrent_slots", m.device)
+        history = bool(params.get("recurrent_history"))
+        a["conv_mode"] = 2 if history and params.get("recurrent_spec_step") else 1 if history else 0
+    clips = [c for c in (m.q_norm, m.k_norm, getattr(getattr(m, "rel_bias", None), "clip", None))
+             if getattr(c, "log_alpha", 0.0)]
+    if clips:
+        from ..rel_bias import query_positions_cached
+        a["clip_positions"] = query_positions_cached(params, bsz, seqlen, torch.device(m.device))
+    return a
+
+
+def build_bc_swa(module, layer_state, split_inputs: bool = False):
     """Build a BCAttn over a sliding-window recurrent state: the per-slot fp16 K/V span pool
     viewed as a paged cache (state size is a multiple of the page size, so the geometry is fixed
     and each slot captures exactly once). Returns None when unsupported."""
     m = module
     k_states, v_states = layer_state.get_state_tensors()
     if not (
-        _module_eligible(m) and
+        _module_eligible(m, split_inputs) and
         getattr(m, "qsa_indexer", None) is None and
         k_states is not None and
         k_states.device == torch.device(m.device) and
@@ -769,7 +1239,14 @@ def build_bc_swa(module, layer_state):
     return bca
 
 
-def build_bc_attn(module, layer):
+def _hot_rows(hot, threshold: int, kp_pool: int) -> int:
+    """Largest batch of single-token steps the hot block cache can serve in either regime."""
+    from .qsa_hot import step_entries
+    per_job = min(step_entries(1, 1, sparse, threshold, kp_pool, hot.block) for sparse in (False, True))
+    return min(hot.num_slots // (2 * per_job), DECODE_MAX_BSZ)
+
+
+def build_bc_attn(module, layer, split_inputs: bool = False):
     """Build a BCAttn for the module/cache-layer pair, or return None when the configuration
     is not supported (caller falls back to the dispatch path)."""
     from ...cache import CacheLayer_quant, CacheLayer_fp16
@@ -778,7 +1255,7 @@ def build_bc_attn(module, layer):
     m = module
     qsa_idx = getattr(m, "qsa_indexer", None)
     if not (
-        _module_eligible(m) and
+        _module_eligible(m, split_inputs) and
         isinstance(layer, (CacheLayer_quant, CacheLayer_fp16)) and
         (not isinstance(layer, CacheLayer_quant) or (
             layer.compand_a == 0.0 and layer.qk is not None and
@@ -795,11 +1272,14 @@ def build_bc_attn(module, layer):
     ):
         _trace_build(m, None, "attn")
         return None
+    hot = layer.hot if (qsa_idx is not None and layer.sysmem and layer.hot is not None) else None
+    if hot is not None and _hot_rows(hot, qsa_idx.sparse_threshold(), _qsa_kp_pool(qsa_idx.block_topk)) == 0:
+        hot = None
     if isinstance(layer, CacheLayer_quant):
         bca = BCAttn(m, layer.qk, layer.qv, layer.sk, layer.sv, layer.k_bits, layer.v_bits,
-                     qsa_layer = layer if qsa_idx is not None else None)
+                     qsa_layer = layer if qsa_idx is not None else None, hot = hot)
     else:
         bca = BCAttn(m, layer.k, layer.v,
-                     qsa_layer = layer if qsa_idx is not None else None)
+                     qsa_layer = layer if qsa_idx is not None else None, hot = hot)
     _trace_build(m, bca, "attn")
     return bca

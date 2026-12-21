@@ -78,7 +78,12 @@ py::class_<BC_MLAttention, std::shared_ptr<BC_MLAttention>>(m, "BC_MLAttention")
     py::arg("kpool_ape") = py::none(),
     py::arg("kpool_plane") = py::none()
 )
+.def("set_gathered", &BC_MLAttention::set_gathered,
+    py::arg("sinks"),
+    py::arg("out_gate")
+)
 .def("needs_configure", &BC_MLAttention::needs_configure)
+.def("configure_slot_gate", &BC_MLAttention::configure_slot_gate)
 .def("configure_slot", &BC_MLAttention::configure_slot,
     py::arg("bsz"),
     py::arg("q_len"),
@@ -137,4 +142,31 @@ py::class_<BC_MLAttention, std::shared_ptr<BC_MLAttention>>(m, "BC_MLAttention")
     py::arg("k_pool_update") = nullptr,
     py::arg("k_pool_expand") = nullptr
 )
-.def("run", &BC_MLAttention::run);
+.def("configure_slot_staged", &BC_MLAttention::configure_slot_staged,
+    py::arg("bsz"),
+    py::arg("q_len"),
+    py::arg("regime"),
+    py::arg("stage_ckv"),
+    py::arg("stage_scales") = py::none(),
+    py::arg("stage_kpe") = py::none(),
+    py::arg("stage_bt"),
+    py::arg("stage_indices"),
+    py::arg("k_stage_ext"),
+    py::arg("stage_kp")
+)
+.def("run", &BC_MLAttention::run,
+    py::arg("bsz"),
+    py::arg("q_len"),
+    py::arg("x"),
+    py::arg("y"),
+    py::arg("cache_seqlens"),
+    py::arg("block_table"),
+    py::arg("position"),
+    py::arg("positions"),
+    py::arg("position_ids"),
+    py::arg("regime"),
+    py::arg("t_total"),
+    py::arg("ext_indices"),
+    py::arg("ext_k_len"),
+    py::arg("ext_shared_hw") = 0
+);

@@ -1,6 +1,6 @@
 from __future__ import annotations
 import torch
-from .device_copy import to_device
+from .device_copy import host_to_device, to_device
 
 class SeqTensor:
 
@@ -155,12 +155,15 @@ def get_for_device(
             dv = to_device(v, device)
             scache[device] = dv
     else:
-        # Pinned sources upload asynchronously: the copy is stream-ordered ahead of the kernels
-        # that consume it, so the host never stalls. Callers that reuse pinned staging buffers
-        # must not refill them until a sync point (the generator syncs every iteration when
-        # collecting sampled tokens)
-        nb = v.device.type == "cpu" and v.is_pinned()
-        dv = to_device(v, device, non_blocking = nb)
+        # Host sources upload asynchronously: the copy is stream-ordered ahead of the kernels that
+        # consume it, so the host never stalls, and a blocking copy here would wait out everything
+        # queued on the device, a chunk still on its way from the device before it included.
+        # Callers that reuse pinned staging buffers must not refill them until a sync point (the
+        # generator syncs every iteration when collecting sampled tokens)
+        if v.device.type == "cpu" and torch.device(device).type != "cpu":
+            dv = host_to_device(v, device)
+        else:
+            dv = to_device(v, device)
     cache[cache_key] = (v, dv)
     return dv
 
@@ -193,7 +196,7 @@ def save_tensor_image(
     t: torch.Tensor,
     path: str,
 ):
-    import matplotlib.cm as cm
+    import matplotlib
     from PIL import Image
 
     t = t.detach().to("cpu", copy = True).float()
@@ -205,7 +208,7 @@ def save_tensor_image(
     t -= lo
     t /= (hi - lo + 1e-8)
 
-    rgba = cm.get_cmap("berlin")(t.numpy())
+    rgba = matplotlib.colormaps["berlin"](t.numpy())
     rgb8 = (rgba[..., :3] * 255).astype("uint8")
     im = Image.fromarray(rgb8)
     im.save(path)
@@ -225,6 +228,7 @@ class GTensorCache:
 
     def __init__(self):
         self.cache = {}
+        self.gen = 0
 
     def make_key(self, device, shape, dtype, x):
         device = torch.device(device)
@@ -268,5 +272,6 @@ class GTensorCache:
 
     def drop_all(self):
         self.cache.clear()
+        self.gen += 1
 
 g_tensor_cache = GTensorCache()

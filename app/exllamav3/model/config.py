@@ -15,6 +15,10 @@ class InferParams:
     Runtime inference parameters. Configure before loading model/modules
     """
 
+    # Conversion only: keep block-scaled fp4/fp8 checkpoint linears packed as stored and dequantize to fp16 per
+    # use (LinearFP16Packed), so a layer of hundreds of fp4 experts costs a quarter of its fp16 footprint
+    packed_fp16_source: bool = False
+
     # Avoid reconstruct path during GEMM. Forces use of low-bsz GEMM/GEMV kernels. Also disables MGEMM path
     no_reconstruct: bool = False
 
@@ -44,9 +48,12 @@ class InferParams:
         self.moe_cpu_offload_assigned = {}
         # Experimental: per-layer expert split — run the TAIL N routed experts of every
         # eligible block-sparse MoE layer on the CPU worker instead of whole layers, so the
-        # CPU GEMMs overlap each layer's own GPU expert compute. Mutually exclusive with
-        # moe_cpu_offload. Layer-split mode only; requires mul1-codebook experts
+        # CPU GEMMs overlap each layer's own GPU expert compute. Per component like the whole-layer
+        # budgets, and a component takes one or the other: a draft component sharing this config
+        # stays on the GPU unless it is given a split of its own, sized for its own expert count.
+        # Layer-split mode only; requires mul1-codebook experts
         self.moe_cpu_split = int(os.environ.get("EXL3_MOE_CPU_SPLIT", 0))
+        self.draft_moe_cpu_split = 0
         # Pinned expert arena for the CPU worker: the worker's expert weights live in
         # shared chunks the parent maps and page-locks, so streamed prefill DMAs expert blocks
         # straight out of the arena and the per-layer split can promote experts into spare GPU
@@ -69,6 +76,10 @@ class InferParams:
         # can neither swap it out nor reclaim it (a swapped row costs a page-in inside the forward). Linux; needs
         # RLIMIT_MEMLOCK to cover the table or CAP_IPC_LOCK. Set before loading the model
         self.ngram_lock = os.environ.get("EXL3_NGRAM_LOCK", "0") != "0"
+        # Bounded RAM cache (MiB) for a disk-streamed n-gram table (0 = disabled; defaults to 256 on Windows where
+        # unbuffered streaming bypasses the OS file cache, and 0 on Linux where the OS page cache handles warm reads).
+        # Clamped to the table's size and available host RAM (keeping EXL3_HOST_MEM_RESERVE_MB free). Set before loading
+        self.ngram_cache_mb = max(0, int(os.environ.get("EXL3_NGRAM_CACHE_MB") or ("256" if os.name == "nt" else "0")))
         # Stream the token embedding table from disk with per-forward row gathers instead of
         # holding it in system RAM. Works for quantized and unquantized tables. Set before
         # loading the model
@@ -107,6 +118,7 @@ class Config(ABC):
         directory: str,
         model_classes: dict,
         layer_map: list[int] | str | None = None,
+        config_key: str | None = None,
         **kwargs,
     ):
         """
@@ -144,6 +156,16 @@ class Config(ABC):
             f"Unexpected architecture {arch} in {self.config_filename}, should be {self.arch_string}."
         self.architecture = arch
 
+        # Some multimodal wrappers keep the language model's HF config in a named sub-dict.
+        # The wrapper architecture is still checked above, while architecture-specific parsers
+        # can read model dimensions and layer layouts from the nested language-model config.
+        if config_key is not None:
+            assert config_key in self.config_dict, \
+                f"Missing {config_key!r} in {self.config_filename}"
+            # Keep wrapper-level token IDs and shared generation settings available while
+            # using the nested config as the source of language-model dimensions.
+            self.config_dict = {**self.config_dict[config_key], **self.config_dict}
+
         # Collect all .safetensors files in directory
         self.stc = SafetensorsCollection(directory, kwargs.get("load_method"), self.get_tensor_name_fixes())
 
@@ -155,13 +177,33 @@ class Config(ABC):
         self.image_token_id = self.read_cfg(int, ["image_token_id", "image_token_index"], None)
         self.vocab_size = self.read_cfg(int, ["vocab_size", "text_config->vocab_size"], None)
         if isinstance(self.eos_token_id, list):
-            self.eos_token_id_list = self.eos_token_id
-            self.eos_token_id = self.eos_token_id[0]
+            self.eos_token_id_list = list(self.eos_token_id)
+            self.eos_token_id = self.eos_token_id[0] if self.eos_token_id else None
         else:
             self.eos_token_id_list = [self.eos_token_id]
 
         # Make sure no None entries in list
         self.eos_token_id_list = [e for e in self.eos_token_id_list if e is not None]
+
+        # Union extra EOS token IDs from generation_config.json (e.g. <|eot|> alongside <|end_of_text|>)
+        # so callers reading config.eos_token_id_list before/without constructing Tokenizer get the full set.
+        gen_cfg_path = os.path.join(directory, "generation_config.json")
+        if os.path.isfile(gen_cfg_path):
+            try:
+                with open(gen_cfg_path, encoding = "utf8") as f:
+                    gen_cfg = json.load(f)
+                if isinstance(gen_cfg, dict):
+                    gen_eos = gen_cfg.get("eos_token_id")
+                    if gen_eos is not None:
+                        if not isinstance(gen_eos, list):
+                            gen_eos = [gen_eos]
+                        for e in gen_eos:
+                            if isinstance(e, int) and not isinstance(e, bool) and e not in self.eos_token_id_list:
+                                self.eos_token_id_list.append(e)
+                        if self.eos_token_id is None and self.eos_token_id_list:
+                            self.eos_token_id = self.eos_token_id_list[0]
+            except (OSError, ValueError):
+                pass
 
         # Standard params, unused
         self.initializer_range = self.read_cfg(float, "initializer_range", 0.02)
@@ -264,6 +306,10 @@ class Config(ABC):
         architectures = get_architectures()
 
         config_filename = os.path.join(directory, "config.json")
+        if not os.path.exists(config_filename):
+            from exllamav3.architecture.solospec import is_solospec_dir, SoloSpecConfig
+            if is_solospec_dir(directory):
+                return SoloSpecConfig(directory, **kwargs)
         with open(config_filename, encoding = "utf8") as f:
             config_dict = json.load(f)
 

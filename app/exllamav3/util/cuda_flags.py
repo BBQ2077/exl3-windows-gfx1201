@@ -44,6 +44,9 @@ def nvcc_has_compress_mode(nvcc: list[str] | None) -> bool:
 # them missing through its HAS_* attributes (bindings.cpp), which the Python side checks before using them
 HIP_EXCLUDED_SOURCES = {
     "hgemm_f16acc.cu",      # fp16-accumulator hgemm (hgemm_f16acc): GeForce tensor-core PTX; RDNA uses rocm/wmma_gemm.cu
+    "igemm_had.cu",         # CUDA INT8 tensor-core GEMM with fused Hadamard epilogue + cublasLt INT8 path
+    "exl3_gemv_fp32.cu",    # CUDA cp.async / dp4a fp32-exact K=7/8 GEMV; RDNA uses rocm/quant/exl3_gemv_multirow_rdna.cu
+    "exl3_moe_coop_dp4a.cu",# CUDA 4-tile register-streaming dp4a fp32-exact MoE kernels (K <= 4, mul1)
     # Replaced on ROCm by an implementation of the same interface under rocm/
     "exl3_gemv.cu",         # -> rocm/quant/exl3_gemv_rdna.cu (exl3_gemv.cuh)
     # The GEMM kernel map, MoE host, comp units and MoE instance units are shared: the kernel headers select
@@ -207,6 +210,67 @@ def patch_hip_ninja_file_writer(cpp_extension) -> None:
 
     cpp_extension._maybe_write = _maybe_write
     cpp_extension._exllamav3_ninja_patched = True
+
+
+# The CPU MoE kernel units, by source path: build lines of torch's build.ninja look like
+# "build <object>: compile <source>" (one per translation unit, the same in setup.py and JIT builds)
+_CPU_MOE_UNIT = re.compile(r"^(build .*?): compile (.*?[\\/]cpu[\\/]moe_mul1\w*\.cpp)$", re.M)
+
+
+def clang_cl_for_cpu_units() -> str | None:
+    """
+    Windows only, opt-in: the clang-cl.exe named by EXL3_MOE_CLANG_CL, which then compiles the CPU MoE
+    kernel units (cpu/moe_mul1*.cpp) in place of cl.exe. Those kernels pick their ISA per function with
+    target() attributes and are tuned for GCC/Clang code generation; MSVC has no per-function target
+    (M1_TARGET_* expand to nothing) and builds them into far slower code. clang-cl objects use the MSVC ABI
+    and link with the rest of the extension unchanged. Unset or empty: every unit stays on cl.exe.
+    """
+    if os.name != "nt":
+        return None
+    path = os.environ.get("EXL3_MOE_CLANG_CL", "").strip().strip('"')
+    if not path:
+        return None
+    if not os.path.isfile(path):
+        print(f" !! EXL3_MOE_CLANG_CL={path} does not exist; the CPU MoE units are compiled with cl.exe", flush = True)
+        return None
+    return path
+
+
+def rewrite_clang_cl_ninja_file(content: str, clang_cl: str) -> str:
+    """
+    Compile the CPU MoE kernel units of a Windows build.ninja with clang-cl (see clang_cl_for_cpu_units).
+    The rule takes the same cl-style flags minus /GL (a clang-cl object carries no MSVC link-time code)
+    and the /O* level, at -O3. FMA contraction stays off as in cl.exe, so the epilogue rounds the same and
+    both builds produce bit-identical outputs.
+    """
+    if "rule clang_cl_compile" in content or not _CPU_MOE_UNIT.search(content):
+        return content
+    m = re.search(r"^cflags = (.*)$", content, re.M)
+    flags = shlex.split(m.group(1), posix = False) if m else []   # keeps quoted paths with spaces whole
+    cflags = " ".join(f for f in flags if f not in ("/GL", "/O1", "/O2", "/Ox"))
+    rule = (
+        "rule clang_cl_compile\n"
+        f'  command = "{clang_cl}" /showIncludes {cflags} $post_cflags '
+        "/O2 /clang:-O3 /clang:-ffp-contract=off -Wno-unused-command-line-argument -c $in /Fo$out\n"
+        "  deps = msvc\n\n"
+    )
+    content = content.replace("rule compile\n", rule + "rule compile\n", 1)
+    return _CPU_MOE_UNIT.sub(r"\1: clang_cl_compile \2", content)
+
+
+def patch_clang_cl_ninja_file_writer(cpp_extension, clang_cl: str) -> None:
+    """Route torch's build.ninja through rewrite_clang_cl_ninja_file, the same way as patch_hip_ninja_file_writer"""
+    if getattr(cpp_extension, "_exllamav3_clang_cl_patched", False):
+        return
+    orig = cpp_extension._maybe_write
+
+    def _maybe_write(filename, new_content):
+        if os.path.basename(filename) == "build.ninja":
+            new_content = rewrite_clang_cl_ninja_file(new_content, clang_cl)
+        return orig(filename, new_content)
+
+    cpp_extension._maybe_write = _maybe_write
+    cpp_extension._exllamav3_clang_cl_patched = True
 
 
 def hip_include_flags(sources_dir: str) -> list[str]:
